@@ -1,0 +1,129 @@
+[region]
+id = "melbourne"
+name = "Greater Melbourne"
+country = "AU"
+state = "Victoria"
+schema_version = 1
+h3_resolution = 9
+
+[bounds]
+min_lat = -38.50
+max_lat = -37.40
+min_lon = 144.33
+max_lon = 145.88
+default_center_lat = -37.8136
+default_center_lon = 144.9631
+default_zoom = 11.5
+
+[[landmarks]]
+id = "melb_cbd"
+name = "Melbourne CBD (Flinders St)"
+category = "cbd"
+lat = -37.8183
+lon = 144.9671
+
+[[landmarks]]
+id = "port_phillip_st_kilda"
+name = "Port Phillip Bay (St Kilda Beach)"
+category = "waterfront"
+lat = -37.8640
+lon = 144.9729
+
+[[landmarks]]
+id = "yarra_botanic"
+name = "Yarra River & Royal Botanic Gardens"
+category = "nature"
+lat = -37.8304
+lon = 144.9796
+
+[[landmarks]]
+id = "unimelb"
+name = "University of Melbourne (Parkville)"
+category = "education"
+lat = -37.7983
+lon = 144.9610
+
+[[landmarks]]
+id = "monash_clayton"
+name = "Monash University (Clayton)"
+category = "education"
+lat = -37.9105
+lon = 145.1362
+
+[[landmarks]]
+id = "mel_airport"
+name = "Melbourne Airport (Tullamarine)"
+category = "airport"
+lat = -37.6690
+lon = 144.8410
+
+[[landmarks]]
+id = "dandenong_ranges"
+name = "Dandenong Ranges National Park"
+category = "nature"
+lat = -37.8833
+lon = 145.3500
+
+[[datasets]]
+id = "basemap_tiles"
+name = "Offline Basemap Tiles (PMTiles)"
+fresh_days = 60
+aging_days = 90
+stale_days = 180
+probe_method = "head_etag"
+
+[[datasets]]
+id = "osm_melbourne"
+name = "OSM Amenities & Street Network"
+fresh_days = 21
+aging_days = 30
+stale_days = 60
+probe_method = "md5_sidecar"
+
+[[datasets]]
+id = "ptv_gtfs"
+name = "PTV Public Transit (GTFS)"
+fresh_days = 14
+aging_days = 21
+stale_days = 30
+probe_method = "head_etag_and_gtfs_expiry"
+
+[[datasets]]
+id = "abs_census"
+name = "ABS Suburbs & Census 2021"
+fresh_days = 300
+aging_days = 365
+stale_days = 450
+probe_method = "release_manifest"
+
+[[datasets]]
+id = "dffh_rents"
+name = "DFFH Victorian Rental Report"
+fresh_days = 75
+aging_days = 95
+stale_days = 120
+probe_method = "ckan_metadata"
+
+[[datasets]]
+id = "csa_crime"
+name = "CSA Victoria Crime Statistics"
+fresh_days = 75
+aging_days = 95
+stale_days = 120
+probe_method = "ckan_metadata"
+
+[[datasets]]
+id = "deeca_canopy"
+name = "DEECA Urban Tree Canopy & Heat"
+fresh_days = 300
+aging_days = 365
+stale_days = 400
+probe_method = "ckan_metadata"
+
+[[datasets]]
+id = "epa_air"
+name = "EPA Victoria AirWatch"
+fresh_days = 3
+aging_days = 7
+stale_days = 14
+probe_method = "api_timestamp"

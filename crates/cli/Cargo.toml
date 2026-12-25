@@ -1,0 +1,13 @@
+[package]
+name = "livability-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+livability-engine.workspace = true
+livability-ingest.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

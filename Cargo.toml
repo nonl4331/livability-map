@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine",
+    "crates/ingest",
+    "crates/app",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+earcutr = "0.4"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+h3o = { version = "0.9", features = ["serde"] }
+flate2 = "1"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+osmpbf = "0.3"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+livability-engine = { path = "crates/engine" }
+livability-ingest = { path = "crates/ingest" }
+
+# Scoring and drawing half a million buildings is unusably slow without optimisation.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
