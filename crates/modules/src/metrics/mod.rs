@@ -10,4 +10,23 @@ macro_rules! modules {
 
 // Later modules may use what earlier ones worked out. Delete a line, and its file, to remove one.
 modules! {
+    rent,
+    crime,
+    daily_needs,
+    walkability,
+    transit_access,
+    stations,
+    night_service,
+    step_free,
+    parks,
+    tree_canopy,
+    noise,
+    outlook,
+    hills,
+    eating_out,
+    cycling,
+    schools,
+    hazards,
+    crashes,
+    living_cost,
 }
