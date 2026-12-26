@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Cursor};
+use crate::addresses::NO_ADDRESS;
 use crate::gtfs::simplify_mask;
 
 pub const EXTRACT_URL: &str = "https://download.bbbike.org/osm/bbbike/Melbourne/Melbourne.osm.pbf";
@@ -718,8 +719,8 @@ pub fn region_from_extract(pbf: &[u8], detected: Vec<Vec<LatLon>>, estimates: &S
                 (Some(n), None) => format!("{n}, {name}"),
                 (None, Some(s)) => format!("{s}, {name}"),
                 (None, None) => match r.id {
-                    Some(id) => format!("Building #{id}, {name}"),
-                    None => format!("Unaddressed building, {name}"),
+                    Some(id) => format!("{}{id}, {name}", NO_ADDRESS[1]),
+                    None => format!("{}, {name}", NO_ADDRESS[0]),
                 },
             };
 

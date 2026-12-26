@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Polite HTTP client configuration matching Section 7.2 of DESIGN_SPEC.md.
+/// Polite HTTP client configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoliteClientConfig {
     pub user_agent: String,
@@ -234,11 +234,55 @@ impl PoliteHttpClient {
 
     /// Cache-first GET (or POST with cache key) with conditional ETag/Last-Modified revalidation
     /// and strict Hard Offline Mode enforcement.
-    pub fn fetch_cached(
+    pub fn fetch_cached(&self, cache_key_url: &str, post_body: Option<&str>, ttl_secs: i64) -> Result<CachedResponse> {
+        self.request(cache_key_url, post_body, ttl_secs, &|_| Ok(()))
+    }
+
+    /// The same, for answers that can be told from error pages. A bad answer is never kept, one kept
+    /// earlier is asked for again, and when nothing better comes the last good copy is used, however
+    /// old. The second value then says what went wrong.
+    pub fn fetch_checked(
         &self,
         cache_key_url: &str,
         post_body: Option<&str>,
         ttl_secs: i64,
+        check: &dyn Fn(&[u8]) -> Result<()>,
+    ) -> Result<(CachedResponse, Option<String>)> {
+        if let Some(kept) = self.kept(cache_key_url)?
+            && check(&kept.bytes).is_err()
+        {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.execute("DELETE FROM http_cache WHERE url = ?1", params![cache_key_url])?;
+        }
+        match self.request(cache_key_url, post_body, ttl_secs, check) {
+            Ok(r) => Ok((r, None)),
+            Err(e) => match self.kept(cache_key_url)? {
+                Some(old) => Ok((old, Some(format!("{e:#}")))),
+                None => Err(e),
+            },
+        }
+    }
+
+    /// The stored answer, whatever its age.
+    fn kept(&self, cache_key_url: &str) -> Result<Option<CachedResponse>> {
+        let row: Option<(String, i64)> = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            conn.query_row("SELECT sha256, fetched_at FROM http_cache WHERE url = ?1", params![cache_key_url], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+        };
+        let Some((sha256, fetched_at)) = row else { return Ok(None) };
+        let bytes = std::fs::read(self.raw_dir.join(&sha256)).ok();
+        Ok(bytes.map(|bytes| CachedResponse { bytes, sha256, from_cache: true, revalidated_304: false, fetched_at }))
+    }
+
+    fn request(
+        &self,
+        cache_key_url: &str,
+        post_body: Option<&str>,
+        ttl_secs: i64,
+        check: &dyn Fn(&[u8]) -> Result<()>,
     ) -> Result<CachedResponse> {
         let now = Utc::now().timestamp();
         let host = Self::extract_host(cache_key_url);
@@ -292,6 +336,9 @@ impl PoliteHttpClient {
         if !self.check_robots_allowed(cache_key_url, &host)? {
             return Err(anyhow!("robots.txt disallows fetching {cache_key_url}"));
         }
+
+        // Without the old file, "not modified" would leave us with nothing.
+        let cached_row = cached_row.filter(|r| self.raw_dir.join(&r.2).exists());
 
         // 4. Perform polite conditional request with exponential backoff on 429/503.
         let mut backoff_ms = 600u64;
@@ -378,6 +425,7 @@ impl PoliteHttpClient {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
             let bytes = resp.bytes()?.to_vec();
+            check(&bytes).with_context(|| format!("unusable answer from {host}"))?;
             let sha256 = sha256_hex(&bytes);
             let raw_path = self.raw_dir.join(&sha256);
             std::fs::write(&raw_path, &bytes)
@@ -551,6 +599,21 @@ mod tests {
         assert!(resp.from_cache);
         assert_eq!(resp.bytes, b"{\"ok\":true}");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn error_pages_are_dropped_and_old_copies_kept() {
+        let tmp = std::env::temp_dir().join(format!("livability_checked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let config = PoliteClientConfig { offline_mode: true, ..Default::default() };
+        let client = PoliteHttpClient::open(&tmp.join("c.sqlite"), tmp.join("raw"), config).unwrap();
+        let check = |b: &[u8]| if b.starts_with(b"<") { Err(anyhow!("a web page")) } else { Ok(()) };
+        client.put_local_cache_entry("https://a.invalid/bad", b"<html>busy", None, 3600).unwrap();
+        assert!(client.fetch_checked("https://a.invalid/bad", None, 3600, &check).is_err());
+        assert!(client.kept("https://a.invalid/bad").unwrap().is_none(), "forgotten, so the next sync asks again");
+        client.put_local_cache_entry("https://a.invalid/good", b"data", None, -5).unwrap();
+        assert_eq!(client.fetch_checked("https://a.invalid/good", None, 3600, &check).unwrap().0.bytes, b"data");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

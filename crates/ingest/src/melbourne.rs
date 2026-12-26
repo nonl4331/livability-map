@@ -5,6 +5,7 @@ use crate::staleness::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use crate::addresses::fill_addresses;
 use crate::gtfs::{GTFS_URL, read_timetable};
 use crate::osm_extract::{
     COVERAGE_KM, DETECTED_INDEX_URL, EXTRACT_URL, Region, detected_urls, read_detected, region_from_extract,
@@ -99,12 +100,14 @@ pub fn sync_melbourne_region(paths: &AppPaths, online: bool) -> Result<SyncRepor
             .collect::<Result<Vec<_>>>()?;
         let detected: Vec<Vec<_>> =
             files.par_iter().map(|f| read_detected(&f.bytes)).collect::<Result<_>>()?;
-        let region = region_from_extract(&resp.bytes, detected.concat(), &estimates)
+        let mut region = region_from_extract(&resp.bytes, detected.concat(), &estimates)
             .context("reading the OSM extract")?;
-        Ok((region, resp))
+        let addresses = fill_addresses(&client, &mut region.buildings);
+        Ok((region, resp, addresses))
     });
     match extract {
-        Ok((region, resp)) => {
+        Ok((region, resp, addresses)) => {
+            notes.push(addresses);
             let Region { suburbs: real_suburbs, buildings: list, streets, supermarkets } = region;
             let usable = list.iter().filter(|b| b.polygon.len() >= 3 && b.area_sqm > 0.0).count();
             let gate = evaluate_sanity_gate(
@@ -138,7 +141,7 @@ pub fn sync_melbourne_region(paths: &AppPaths, online: bool) -> Result<SyncRepor
                         if resp.from_cache { "from cache" } else { "downloaded" }
                     ));
                     notes.push(format!(
-                        "{} of the suburbs have no rent, crime, canopy or school estimates",
+                        "{} of the suburbs have no rent, crime, greenery or school estimates",
                         suburbs.len() - with_figures
                     ));
                 }
@@ -193,10 +196,10 @@ pub fn sync_melbourne_region(paths: &AppPaths, online: bool) -> Result<SyncRepor
     }
     // Constants built into the app. The loader reports these as estimates whatever their date.
     for (id, name, rows) in [
-        ("abs_census", "Suburb Outlines & Schools", suburbs.len()),
-        ("dffh_rents", "Suburb Rents", suburbs.len()),
-        ("csa_crime", "Suburb Crime Rates", suburbs.len()),
-        ("deeca_canopy", "Suburb Tree Canopy & Flood", suburbs.len()),
+        ("abs_census", "Built-in School Figures", suburbs.len()),
+        ("dffh_rents", "Built-in Rents", suburbs.len()),
+        ("csa_crime", "Built-in Crime Rates", suburbs.len()),
+        ("deeca_canopy", "Built-in Greenery & Flood", suburbs.len()),
     ] {
         upsert_dataset_freshness(&conn, id, name, now, None, None, rows as u64, None, None)?;
     }

@@ -1,3 +1,4 @@
+mod addresses;
 pub mod cache;
 pub mod coordinator;
 pub mod gtfs;
