@@ -1,0 +1,21 @@
+/target
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+*.pmtiles
+*.mbtiles
+*.osm.pbf
+.DS_Store
+# Map data, downloads and personal settings belong in ~/.local/share/livability_map, never here.
+*.sqlite
+*.sqlite-*
+*.pbf
+*.gpkg
+*.geojson
+*.parquet
+resident_reports.json
+/cache/
+/exports/
+/regions/*/*
+!/regions/*/manifest.toml
