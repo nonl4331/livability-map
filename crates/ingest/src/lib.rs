@@ -6,6 +6,7 @@ pub mod melbourne;
 pub mod map_details;
 pub mod offline_map;
 pub mod osm_extract;
+pub mod places;
 pub mod staleness;
 mod street_ways;
 

@@ -2,6 +2,8 @@ use crate::anchors::{LandmarkRelation, PersonalAnchor, TravelMode};
 use crate::buildings::BuildingLayer;
 use crate::freshness::{FreshnessStatus, StaleMitigationPolicy};
 use crate::geo::LatLon;
+use crate::overlays::SEQUENTIAL_RANGE;
+use crate::metrics::{MetricColumn, MetricId, MetricSpec, MetricStore, dataset_id, format_value};
 use crate::routing::{ModeSet, RaptorResult, TransitNetwork};
 use crate::suburbs::{SuburbLayer, SuburbRecord};
 use crate::user_store::{UserPolygon, UserPolygonRole};
@@ -20,6 +22,9 @@ pub enum AggregationMode {
     PowerMean { p: f32 },
     /// Optional compensatory weighted arithmetic mean.
     ArithmeticMean,
+    /// Adjusted Mazziotta-Pareto index: the mean, less a penalty that grows with how uneven the
+    /// factors are. Between the other two in strictness.
+    MazziottaPareto,
 }
 
 impl Default for AggregationMode {
@@ -61,6 +66,26 @@ pub enum ResponseCurve {
 }
 
 impl ResponseCurve {
+    /// `None` for bands, which have a best value in the middle.
+    pub fn lower_is_better(&self) -> Option<bool> {
+        match *self {
+            Self::LinearClamped { invert, .. } => Some(invert),
+            Self::Decay { .. } => Some(true),
+            Self::SweetSpotBand { .. } => None,
+        }
+    }
+
+    /// The value that gets the mark `u`, for labelling colour scales. `None` for bands, where two do.
+    pub fn value_at(&self, u: f32) -> Option<f32> {
+        match *self {
+            Self::LinearClamped { min, max, invert } => Some(min + (max - min) * if invert { 1.0 - u } else { u }),
+            Self::Decay { free_zone, scale, power } => {
+                Some(free_zone + scale * (-u.clamp(1e-6, 1.0).ln()).powf(1.0 / power))
+            }
+            Self::SweetSpotBand { .. } => None,
+        }
+    }
+
     pub fn evaluate(&self, raw: f32) -> f32 {
         match *self {
             Self::LinearClamped { min, max, invert } => {
@@ -117,12 +142,14 @@ pub enum FactorMetric {
     Schools,
     TransitStopWalk,
     SupermarketWalk,
+    /// Supplied by an optional module; see [`crate::metrics`].
+    Extra(MetricId),
 }
 
 impl FactorMetric {
-    /// True when the values are the built-in suburb figures rather than downloaded data.
+    /// True when the app only has built-in suburb figures for this, unless a module supplies better.
     pub fn is_estimate(self) -> bool {
-        !matches!(self, Self::QuietnessNoise | Self::TransitStopWalk | Self::SupermarketWalk)
+        !matches!(self, Self::QuietnessNoise | Self::TransitStopWalk | Self::SupermarketWalk | Self::Extra(_))
     }
 }
 
@@ -143,6 +170,9 @@ pub struct FactorConfig {
     pub curve: ResponseCurve,
     pub hard_min: Option<f32>,
     pub hard_max: Option<f32>,
+    /// What the limits were set in, if not `unit`: a module may measure on another scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_scale: Option<LimitScale>,
     pub freshness: FreshnessStatus,
 }
 
@@ -162,7 +192,20 @@ fn supermarket_factor() -> FactorConfig {
         curve: ResponseCurve::Decay { free_zone: 400.0, scale: 900.0, power: 1.3 },
         hard_min: None,
         hard_max: None,
+        limit_scale: None,
         freshness: FreshnessStatus::Fresh,
+    }
+}
+
+/// Walk to the nearest stop of any kind. Known for buildings only.
+fn stop_walk_factor() -> FactorConfig {
+    FactorConfig {
+        id: "stop_walk".into(),
+        metric: FactorMetric::TransitStopWalk,
+        name: "Walk to a Stop".into(),
+        weight: 0.12,
+        curve: ResponseCurve::Decay { free_zone: 120.0, scale: 420.0, power: 1.3 },
+        ..supermarket_factor()
     }
 }
 
@@ -173,7 +216,7 @@ pub struct ScoringProfile {
     pub name: String,
     pub aggregation: AggregationMode,
     pub stale_mitigation: StaleMitigationPolicy,
-    /// Hard dealbreaker: exclude buildings/suburbs in LSIO flood overlay.
+    /// Hard dealbreaker: exclude places in a flood overlay.
     pub exclude_flood_overlay: bool,
     /// Read from profiles saved before the two noise limits were merged; see
     /// [`Self::merge_legacy_noise_limit`].
@@ -201,7 +244,7 @@ impl ScoringProfile {
                     id: "walkability".into(),
                     metric: FactorMetric::Walkability,
                     dataset_id: "osm_melbourne".into(),
-                    name: "Walkability & Streets".into(),
+                    name: "Overall Walkability".into(),
                     category: "Access".into(),
                     unit: "idx".into(),
                     native_scale: SpatialScale::Suburb,
@@ -210,6 +253,7 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 55.0, max: 98.0, invert: false },
                     hard_min: None,
                     hard_max: None,
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 FactorConfig {
@@ -225,6 +269,7 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 48.0, max: 74.0, invert: true },
                     hard_min: None,
                     hard_max: Some(72.0),
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 FactorConfig {
@@ -240,6 +285,7 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 500.0, max: 760.0, invert: true },
                     hard_min: None,
                     hard_max: Some(750.0),
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 FactorConfig {
@@ -255,13 +301,14 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 3500.0, max: 13500.0, invert: true },
                     hard_min: None,
                     hard_max: None,
+                    limit_scale: None,
                     freshness: FreshnessStatus::Aging { age_days: 78 },
                 },
                 FactorConfig {
                     id: "tree_canopy".into(),
                     metric: FactorMetric::TreeCanopy,
                     dataset_id: "deeca_canopy".into(),
-                    name: "Tree Canopy & Greenery".into(),
+                    name: "Greenery".into(),
                     category: "Environment".into(),
                     unit: "%".into(),
                     native_scale: SpatialScale::Suburb,
@@ -270,13 +317,14 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 10.0, max: 42.0, invert: false },
                     hard_min: None,
                     hard_max: None,
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 FactorConfig {
                     id: "amenities".into(),
                     metric: FactorMetric::Amenities,
                     dataset_id: "osm_melbourne".into(),
-                    name: "Cafes, Parks & Groceries".into(),
+                    name: "Local Shops & Services".into(),
                     category: "Lifestyle".into(),
                     unit: "idx".into(),
                     native_scale: SpatialScale::Suburb,
@@ -285,13 +333,14 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 65.0, max: 98.0, invert: false },
                     hard_min: None,
                     hard_max: None,
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 FactorConfig {
                     id: "schools".into(),
                     metric: FactorMetric::Schools,
                     dataset_id: "abs_census".into(),
-                    name: "School Catchments".into(),
+                    name: "School Zones".into(),
                     category: "Education".into(),
                     unit: "idx".into(),
                     native_scale: SpatialScale::Suburb,
@@ -300,9 +349,11 @@ impl ScoringProfile {
                     curve: ResponseCurve::LinearClamped { min: 70.0, max: 96.0, invert: false },
                     hard_min: None,
                     hard_max: None,
+                    limit_scale: None,
                     freshness: FreshnessStatus::Fresh,
                 },
                 supermarket_factor(),
+                stop_walk_factor(),
             ],
             anchors: vec![PersonalAnchor::default_melbourne_work()],
             landmark_relations: LandmarkRelation::default_melbourne_relations(),
@@ -345,7 +396,8 @@ impl ScoringProfile {
             match f.metric {
                 FactorMetric::Walkability => {
                     f.weight = 0.28;
-                    f.hard_min = Some(84.0);
+                    // Half marks: with real data, more walkable than half of all homes.
+                    f.hard_min = Some(76.5);
                 }
                 FactorMetric::Amenities => f.weight = 0.24,
                 FactorMetric::QuietnessNoise => f.weight = 0.14,
@@ -398,9 +450,32 @@ impl ScoringProfile {
     /// Bring a profile saved by an earlier version up to date.
     pub fn upgrade(&mut self) {
         self.merge_legacy_noise_limit();
+        // Aircraft are part of the noise figure, so the old rule would count them twice.
+        self.landmark_relations.retain(|r| r.id != "airport_avoid");
+        let named = Self::melbourne_balanced().factors;
+        for f in &mut self.factors {
+            if let Some(now) = named.iter().find(|n| n.metric == f.metric) {
+                f.name.clone_from(&now.name);
+            }
+        }
+        for f in &mut self.factors {
+            f.drop_misplaced_limits();
+        }
         if !self.factors.iter().any(|f| f.metric == FactorMetric::SupermarketWalk) {
             // At the end, because Solo and failure flags refer to factors by position.
             self.factors.push(supermarket_factor());
+        }
+        if !self.factors.iter().any(|f| f.metric == FactorMetric::TransitStopWalk) {
+            self.factors.push(stop_walk_factor());
+        }
+    }
+
+    /// Offer the metrics of installed modules as factors, switched off until chosen.
+    pub fn offer(&mut self, specs: impl IntoIterator<Item = &'static MetricSpec>) {
+        for spec in specs {
+            if !self.factors.iter().any(|f| f.metric == spec.metric()) {
+                self.factors.push(spec.factor());
+            }
         }
     }
 
@@ -413,27 +488,17 @@ impl ScoringProfile {
         }
     }
 
-    /// The furthest acceptable walk to a supermarket, if there is a limit.
-    fn supermarket_limit_m(&self) -> Option<f32> {
-        self.supermarket().and_then(|f| f.hard_max)
-    }
-
-    fn supermarket(&self) -> Option<&FactorConfig> {
-        self.factors.iter().find(|f| f.metric == FactorMetric::SupermarketWalk && f.enabled)
-    }
-
-    /// The one noise limit: suburb average at suburb scale, the building's own noise at building scale.
-    fn noise_limit_db(&self) -> Option<f32> {
-        self.factors
-            .iter()
-            .find(|f| f.metric == FactorMetric::QuietnessNoise && f.enabled)
-            .and_then(|f| f.hard_max)
-    }
-
     /// Propagate live dataset freshness statuses from `melbourne.db` onto factors.
-    pub fn apply_dataset_freshness(&mut self, by_dataset: &HashMap<String, FreshnessStatus>) {
+    pub fn apply_dataset_freshness(
+        &mut self,
+        by_dataset: &HashMap<String, FreshnessStatus>,
+        metrics: &MetricStore,
+    ) {
         for f in &mut self.factors {
-            if f.metric.is_estimate() {
+            if let Some(column) = metrics.for_factor(f.metric) {
+                let known = by_dataset.get(&dataset_id(column.spec.id));
+                f.freshness = known.cloned().unwrap_or(FreshnessStatus::Fresh);
+            } else if f.metric.is_estimate() {
                 f.freshness = FreshnessStatus::Estimate;
             } else if let Some(st) = by_dataset.get(&f.dataset_id) {
                 f.freshness = st.clone();
@@ -487,6 +552,12 @@ pub struct InspectorRow {
     pub provenance: String,
     pub freshness: FreshnessStatus,
     pub failed: bool,
+    /// Share of the score this row decides, 0 to 1. Zero for rows shown for information.
+    pub share: f32,
+    /// How many points of 100 it costs, compared with a perfect mark here.
+    pub points_lost: f32,
+    /// The value in everyday words, where a module provides them.
+    pub plain: Option<String>,
 }
 
 /// Complete explainable breakdown for a selected Suburb or Building.
@@ -597,22 +668,260 @@ pub fn suburb_minutes(s: &SuburbRecord, mode: TravelMode, raptor: &RaptorResult,
     all[all.len() / 2]
 }
 
-/// `None` where the figure does not exist.
-fn suburb_raw_metric(s: &SuburbRecord, metric: FactorMetric) -> Option<f32> {
-    if metric.is_estimate() && !s.has_figures() {
-        return None;
+/// Everything a score depends on apart from the profile.
+#[derive(Clone, Copy)]
+pub struct ScoreInputs<'a> {
+    pub suburbs: &'a SuburbLayer,
+    pub buildings: &'a BuildingLayer,
+    pub transit: &'a TransitNetwork,
+    pub metrics: &'a MetricStore,
+    pub zones: &'a [UserPolygon],
+}
+
+/// The place being scored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Suburb(usize),
+    Building(usize),
+}
+
+/// A factor's value at a place, and whether it was measured there or belongs to the whole suburb.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reading {
+    raw: f32,
+    own: bool,
+}
+
+/// The scale a limit belongs to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitScale {
+    pub unit: String,
+    pub curve: ResponseCurve,
+}
+
+/// `(at least, at most)`.
+pub type Limits = (Option<f32>, Option<f32>);
+
+impl FactorConfig {
+    /// The unit and curve in use: those of the real data, or the factor's own for built-in figures.
+    pub fn scale(&self, column: Option<&MetricColumn>) -> LimitScale {
+        match column {
+            Some(c) => c.spec.scale(),
+            None => LimitScale { unit: self.unit.clone(), curve: self.curve },
+        }
     }
-    Some(match metric {
-        FactorMetric::MedianRent2Br => s.median_rent_2br,
-        FactorMetric::CrimeSafety => s.crime_per_100k,
-        FactorMetric::Walkability => s.walkability_idx,
-        FactorMetric::TreeCanopy => s.canopy_pct,
-        FactorMetric::QuietnessNoise => s.avg_noise_db,
-        FactorMetric::Amenities => s.amenity_density,
-        FactorMetric::Schools => s.school_score,
-        FactorMetric::TransitStopWalk => return None,
-        FactorMetric::SupermarketWalk => return s.supermarket_walk_m,
-    })
+
+    /// The limits on the scale in use. One set on another scale rules out the same marks there: "at
+    /// least 84 of the old index" becomes the percentile, or the walking distance, that scores alike.
+    pub fn limits(&self, column: Option<&MetricColumn>) -> Limits {
+        let now = self.scale(column);
+        let set = self.limit_scale.clone().unwrap_or_else(|| self.scale(None));
+        if set.unit == now.unit {
+            return (self.hard_min, self.hard_max);
+        }
+        let (Some(was_low), Some(is_low)) = (set.curve.lower_is_better(), now.curve.lower_is_better()) else {
+            return (None, None);
+        };
+        let convert = |v: Option<f32>| now.curve.value_at(set.curve.evaluate(v?));
+        let (min, max) = (convert(self.hard_min), convert(self.hard_max));
+        if was_low == is_low { (min, max) } else { (max, min) }
+    }
+
+    /// A development version kept limits set in a module's units without saying so. On an index they
+    /// make no sense, and would rule out places at random.
+    fn drop_misplaced_limits(&mut self) {
+        let ResponseCurve::LinearClamped { min, max, .. } = self.curve else { return };
+        if self.unit == "idx" && self.limit_scale.is_none() {
+            let sound = |v: &f32| (min * 0.5..=max * 1.2).contains(v);
+            (self.hard_min, self.hard_max) = (self.hard_min.filter(sound), self.hard_max.filter(sound));
+        }
+    }
+
+    /// Set the limits on the scale in use.
+    pub fn set_limits(&mut self, column: Option<&MetricColumn>, (min, max): Limits) {
+        (self.hard_min, self.hard_max) = (min, max);
+        let now = self.scale(column);
+        let set = min.is_some() || max.is_some();
+        self.limit_scale = (set && now.unit != self.unit).then_some(now);
+    }
+}
+
+/// One factor with its data source looked up, so that scoring a building does no searching.
+struct Term<'a> {
+    factor: &'a FactorConfig,
+    column: Option<&'a MetricColumn>,
+    limits: Limits,
+}
+
+impl<'a> Term<'a> {
+    fn new(factor: &'a FactorConfig, metrics: &'a MetricStore) -> Self {
+        let column = metrics.for_factor(factor.metric);
+        Self { factor, column, limits: factor.limits(column) }
+    }
+
+    /// Real data comes with a curve that fits it; the factor's own suits the built-in figures.
+    fn utility(&self, raw: f32) -> f32 {
+        self.column.map_or(self.factor.curve, |c| c.spec.curve).evaluate(raw)
+    }
+
+    fn violates(&self, raw: f32) -> bool {
+        self.limits.0.is_some_and(|mn| raw < mn) || self.limits.1.is_some_and(|mx| raw > mx)
+    }
+
+    fn name(&self) -> &str {
+        self.column.map_or(&self.factor.name, |c| c.spec.name)
+    }
+
+    fn show(&self, raw: f32) -> String {
+        format_value(self.column.map_or(&self.factor.unit, |c| c.spec.unit), raw)
+    }
+
+    fn read(&self, inputs: &ScoreInputs, place: Place) -> Option<Reading> {
+        let suburb = match place {
+            Place::Suburb(i) => Some(i),
+            Place::Building(i) => inputs.buildings.parent_suburb_indices.get(i).copied().flatten(),
+        };
+        if let Some(column) = self.column {
+            return match place {
+                Place::Suburb(i) => Some(Reading { raw: column.at_suburb(i)?, own: true }),
+                Place::Building(i) => {
+                    Some(Reading { raw: column.at_home(i, suburb)?, own: !column.buildings.is_empty() })
+                }
+            };
+        }
+        let metric = self.factor.metric;
+        if let Place::Building(i) = place {
+            let b = &inputs.buildings.buildings[i];
+            let own = match metric {
+                FactorMetric::QuietnessNoise => Some(b.arterial_noise_db),
+                FactorMetric::TransitStopWalk => Some(b.nearest_stop_walk_m),
+                FactorMetric::SupermarketWalk => b.supermarket_walk_m,
+                _ => None,
+            };
+            if let Some(raw) = own {
+                return Some(Reading { raw, own: true });
+            }
+        }
+        let s = &inputs.suburbs.suburbs[suburb?];
+        if metric.is_estimate() && !s.has_figures() {
+            return None;
+        }
+        let raw = match metric {
+            FactorMetric::MedianRent2Br => s.median_rent_2br,
+            FactorMetric::CrimeSafety => s.crime_per_100k,
+            FactorMetric::Walkability => s.walkability_idx,
+            FactorMetric::TreeCanopy => s.canopy_pct,
+            FactorMetric::QuietnessNoise => s.avg_noise_db,
+            FactorMetric::Amenities => s.amenity_density,
+            FactorMetric::Schools => s.school_score,
+            FactorMetric::SupermarketWalk => s.supermarket_walk_m?,
+            FactorMetric::TransitStopWalk | FactorMetric::Extra(_) => return None,
+        };
+        Some(Reading { raw, own: matches!(place, Place::Suburb(_)) })
+    }
+}
+
+impl ScoreInputs<'_> {
+    /// A factor's value at a place, for tables and rankings.
+    pub fn factor_value(&self, f: &FactorConfig, place: Place) -> Option<f32> {
+        Term::new(f, self.metrics).read(self, place).map(|r| r.raw)
+    }
+
+    /// The same as a mark from 0 to 1.
+    pub fn factor_mark(&self, f: &FactorConfig, place: Place) -> Option<f32> {
+        let term = Term::new(f, self.metrics);
+        term.read(self, place).map(|r| term.utility(r.raw))
+    }
+
+    /// How a factor's value reads, such as `$560/wk`.
+    pub fn factor_text(&self, f: &FactorConfig, raw: f32) -> String {
+        Term::new(f, self.metrics).show(raw)
+    }
+
+    /// Whether any place has a value for this factor.
+    pub fn has_data(&self, f: &FactorConfig) -> bool {
+        match f.metric {
+            FactorMetric::Extra(_) => self.metrics.for_factor(f.metric).is_some(),
+            _ => true,
+        }
+    }
+
+    pub fn position(&self, place: Place) -> LatLon {
+        match place {
+            Place::Suburb(i) => self.suburbs.suburbs[i].centroid,
+            Place::Building(i) => self.buildings.buildings[i].centroid,
+        }
+    }
+
+    /// Whether the flood dealbreaker applies. `None` = not known here.
+    pub fn in_flood_zone(&self, place: Place) -> Option<bool> {
+        const SUBURB_SHARE: f32 = 0.30;
+        if let Some(column) = self.metrics.flood() {
+            return match place {
+                Place::Suburb(i) => column.at_suburb(i).map(|v| v >= SUBURB_SHARE),
+                Place::Building(i) => column.at_building(i).map(|v| v > 0.5),
+            };
+        }
+        // The built-in outlines only cover the suburbs that have built-in figures.
+        match place {
+            Place::Suburb(i) => {
+                let s = &self.suburbs.suburbs[i];
+                s.has_figures().then_some(s.flood_exposure >= SUBURB_SHARE)
+            }
+            Place::Building(i) => {
+                figures_parent(self.buildings, self.suburbs, i)?;
+                Some(self.buildings.buildings[i].flood_risk > 0.55)
+            }
+        }
+    }
+}
+
+/// Running total of weighted marks.
+#[derive(Default, Clone, Copy)]
+struct Blend {
+    weight: f32,
+    sum: f32,
+    squares: f32,
+}
+
+/// Marks this low count as this much in a geometric mean, which would otherwise be zero.
+const MARK_FLOOR: f32 = 1e-3;
+
+impl Blend {
+    fn add(&mut self, mode: AggregationMode, w: f32, u: f32) {
+        if w <= 0.0 {
+            return;
+        }
+        self.weight += w;
+        match mode {
+            AggregationMode::ArithmeticMean => self.sum += w * u,
+            AggregationMode::PowerMean { p } if p.abs() < 1e-4 => self.sum += w * u.max(MARK_FLOOR).ln(),
+            AggregationMode::PowerMean { p } => self.sum += w * u.max(MARK_FLOOR).powf(p),
+            AggregationMode::MazziottaPareto => {
+                // Marks on the index's usual 70 to 130 scale.
+                let z = 70.0 + 60.0 * u;
+                self.sum += w * z;
+                self.squares += w * z * z;
+            }
+        }
+    }
+
+    fn score(&self, mode: AggregationMode) -> f32 {
+        if self.weight <= 1e-6 {
+            return 0.5;
+        }
+        let mean = self.sum / self.weight;
+        match mode {
+            AggregationMode::ArithmeticMean => mean,
+            AggregationMode::PowerMean { p } if p.abs() < 1e-4 => mean.exp(),
+            AggregationMode::PowerMean { p } => mean.powf(1.0 / p),
+            AggregationMode::MazziottaPareto => {
+                let variance = (self.squares / self.weight - mean * mean).max(0.0);
+                (mean - variance / mean - 70.0) / 60.0
+            }
+        }
+        .clamp(0.0, 1.0)
+    }
 }
 
 fn avoid_zone_failures(polygons: &[UserPolygon], pt: LatLon) -> Vec<String> {
@@ -639,6 +948,9 @@ fn landmark_rows(profile: &ScoringProfile, pt: LatLon, scale_tag: &'static str) 
             provenance: r.landmark_name.clone(),
             freshness: FreshnessStatus::Fresh,
             failed,
+            share: r.weight,
+            points_lost: 0.0,
+            plain: None,
         }
     })
 }
@@ -671,35 +983,6 @@ fn freshness_weight_scale(status: &FreshnessStatus, policy: StaleMitigationPolic
     }
 }
 
-fn combine_weighted(items: &[(f32, f32)], mode: AggregationMode) -> f32 {
-    let w_sum: f32 = items.iter().map(|(w, _)| *w).sum();
-    if w_sum <= 1e-6 {
-        return 0.5;
-    }
-    match mode {
-        AggregationMode::ArithmeticMean => {
-            let acc: f32 = items.iter().map(|(w, u)| (*w / w_sum) * u).sum();
-            acc.clamp(0.0, 1.0)
-        }
-        AggregationMode::PowerMean { p } => {
-            const EPS: f32 = 1e-3;
-            if p.abs() < 1e-4 {
-                let log_sum: f32 = items
-                    .iter()
-                    .map(|(w, u)| (*w / w_sum) * u.max(EPS).ln())
-                    .sum();
-                log_sum.exp().clamp(0.0, 1.0)
-            } else {
-                let acc: f32 = items
-                    .iter()
-                    .map(|(w, u)| (*w / w_sum) * u.max(EPS).powf(p))
-                    .sum();
-                acc.powf(1.0 / p).clamp(0.0, 1.0)
-            }
-        }
-    }
-}
-
 fn apply_user_polygons(pt: LatLon, polygons: &[UserPolygon], score: &mut f32, failed_mask: &mut u32) -> Option<String> {
     let mut note = None;
     for up in polygons {
@@ -721,241 +1004,137 @@ fn apply_user_polygons(pt: LatLon, polygons: &[UserPolygon], score: &mut f32, fa
     note
 }
 
-/// Evaluate all Melbourne suburbs in parallel via `rayon`.
-pub fn evaluate_suburbs(
-    suburbs: &SuburbLayer,
-    profile: &ScoringProfile,
-    transit: &TransitNetwork,
-    routing_cache: &AnchorRoutingCache,
-    user_polygons: &[UserPolygon],
-) -> Vec<CellScoreVisual> {
-    let commutes = routing_cache.minutes_to_suburbs(suburbs, profile, transit);
-    (0..suburbs.len())
-        .into_par_iter()
-        .map(|idx| {
-            let s = &suburbs.suburbs[idx];
-            let mut failed_mask = 0u32;
-            let mut terms: Vec<(f32, f32)> = Vec::with_capacity(14);
-
-            for (fi, f) in profile.factors.iter().enumerate() {
-                if !f.enabled {
-                    continue;
-                }
-                let Some(raw) = suburb_raw_metric(s, f.metric) else { continue };
-                if f.hard_min.is_some_and(|mn| raw < mn) || f.hard_max.is_some_and(|mx| raw > mx) {
-                    failed_mask |= 1u32 << fi.min(23);
-                }
-                let w = f.weight * freshness_weight_scale(&f.freshness, profile.stale_mitigation);
-                if w > 0.0 {
-                    terms.push((w, f.curve.evaluate(raw)));
-                }
-            }
-
-            if profile.exclude_flood_overlay && s.flood_exposure >= 0.30 {
-                failed_mask |= 1u32 << 28;
-            }
-
-            // Personal Anchor commute scoring via RAPTOR
-            for (ai, anchor) in profile.anchors.iter().enumerate() {
-                if !anchor.enabled {
-                    continue;
-                }
-                if let Some(minutes) = commutes.get(ai).map(|m| m[idx]) {
-                    if anchor.violates_max(minutes) {
-                        failed_mask |= 1u32 << 26;
-                    }
-                    terms.push((anchor.weight, anchor.utility_for_minutes(minutes)));
-                }
-            }
-
-            // Landmark spatial relations
-            for rel in &profile.landmark_relations {
-                if !rel.enabled {
-                    continue;
-                }
-                let (u, _, failed) = rel.evaluate(s.centroid);
-                if failed {
-                    failed_mask |= 1u32 << 27;
-                }
-                terms.push((rel.weight, u));
-            }
-
-            let mut score = if let Some(solo) = profile.solo_factor
-                && solo < profile.factors.len()
-            {
-                let f = &profile.factors[solo];
-                match suburb_raw_metric(s, f.metric) {
-                    Some(raw) => f.curve.evaluate(raw),
-                    None => return CellScoreVisual::NO_DATA,
-                }
-            } else {
-                combine_weighted(&terms, profile.aggregation)
-            };
-
-            apply_user_polygons(s.centroid, user_polygons, &mut score, &mut failed_mask);
-
-            CellScoreVisual { score, failed_mask }
-        })
-        .collect()
-}
-
-/// Share given to a building's own walk to the supermarket, scaling with the factor's slider.
-fn building_supermarket_weight(profile: &ScoringProfile) -> f32 {
-    profile.supermarket().map_or(0.0, |f| 0.28 * f.weight / 0.14)
-}
-
-/// Share of the building-local score given to arterial noise: 0.38 at the default 18% Acoustic
-/// Quietness weight, scaling with that slider and dropping out when the factor is off.
-fn building_noise_weight(profile: &ScoringProfile) -> f32 {
-    profile
-        .factors
-        .iter()
-        .find(|f| f.metric == FactorMetric::QuietnessNoise)
-        .filter(|f| f.enabled)
-        .map_or(0.0, |f| 0.38 * f.weight / 0.18)
-}
-
-/// The suburb whose figures a building inherits: its own, if there are figures for it.
+/// The suburb whose built-in figures a building inherits: its own, if there are any for it.
 pub fn figures_parent(buildings: &BuildingLayer, suburbs: &SuburbLayer, building: usize) -> Option<usize> {
     let parent = buildings.parent_suburb_indices.get(building).copied().flatten()?;
     suburbs.suburbs.get(parent)?.has_figures().then_some(parent)
 }
 
-/// Evaluate all individual buildings in parallel via `rayon` by blending hyper-local building
-/// attributes (arterial noise, exact stop walk, LSIO flood) with enclosing suburb context. Outside the
-/// suburbs that have figures, commute and landmark rules at the building stand in for that context.
-pub fn evaluate_buildings(
-    buildings: &BuildingLayer,
-    suburbs: &SuburbLayer,
+const FLOOD_BIT: u32 = 1 << 28;
+const LANDMARK_BIT: u32 = 1 << 27;
+const COMMUTE_BIT: u32 = 1 << 26;
+
+fn factor_bit(position: usize) -> u32 {
+    1 << position.min(23)
+}
+
+/// Score every place of one kind. The score is the blend of exactly the rows the Inspector lists,
+/// each taken at the place itself where it is known there, and from its suburb otherwise.
+fn evaluate(
+    inputs: &ScoreInputs,
     profile: &ScoringProfile,
-    transit: &TransitNetwork,
-    routing_cache: &AnchorRoutingCache,
-    user_polygons: &[UserPolygon],
+    commutes: &[Vec<f32>],
+    count: usize,
+    place_of: impl Fn(usize) -> Place + Sync,
 ) -> Vec<CellScoreVisual> {
-    let noise_curve = ResponseCurve::LinearClamped {
-        min: 46.0,
-        max: 74.0,
-        invert: true,
-    };
-    let stop_curve = ResponseCurve::Decay {
-        free_zone: 120.0,
-        scale: 420.0,
-        power: 1.3,
-    };
-    // Inherited context must not include user zones: a zone over a suburb's centroid says nothing
-    // about buildings outside it. Zones are applied once, at each building's own position.
-    let suburb_scores = evaluate_suburbs(suburbs, profile, transit, routing_cache, &[]);
-    // The suburb's typical noise and supermarket walk give way to the building's own.
-    let replaced_bits = profile
+    let mode = profile.aggregation;
+    let terms: Vec<(usize, Term, f32)> = profile
         .factors
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(f.metric, FactorMetric::QuietnessNoise | FactorMetric::SupermarketWalk))
-        .fold(0u32, |m, (i, _)| m | 1u32 << i.min(23));
-    let noise_weight = building_noise_weight(profile);
-    let noise_limit = profile.noise_limit_db();
-    let market = profile.supermarket();
-    let market_weight = building_supermarket_weight(profile);
-    let commutes = routing_cache.minutes_to_buildings(buildings, profile, transit);
+        .filter(|(_, f)| f.enabled)
+        .map(|(i, f)| {
+            let w = f.weight * freshness_weight_scale(&f.freshness, profile.stale_mitigation);
+            (i, Term::new(f, inputs.metrics), w)
+        })
+        .collect();
+    let solo = profile.solo_factor.and_then(|i| profile.factors.get(i)).map(|f| Term::new(f, inputs.metrics));
 
-    (0..buildings.len())
+    (0..count)
         .into_par_iter()
+        .with_min_len(256)
         .map(|idx| {
-            let b = &buildings.buildings[idx];
-            let parent = figures_parent(buildings, suburbs, idx);
+            let place = place_of(idx);
+            let at = inputs.position(place);
             let mut failed_mask = 0u32;
-            if let Some(si) = parent {
-                // Building-level truth replaces the suburb's flood, noise and commute flags.
-                failed_mask =
-                    suburb_scores[si].failed_mask & !(1u32 << 28 | 1u32 << 26 | replaced_bits);
-                if profile.exclude_flood_overlay && b.flood_risk > 0.55 {
-                    failed_mask |= 1u32 << 28;
+            let mut blend = Blend::default();
+            for (i, term, w) in &terms {
+                let Some(r) = term.read(inputs, place) else { continue };
+                if term.violates(r.raw) {
+                    failed_mask |= factor_bit(*i);
                 }
+                blend.add(mode, *w, term.utility(r.raw));
             }
-            if noise_limit.is_some_and(|mx| b.arterial_noise_db > mx) {
-                failed_mask |= 1u32 << 25;
+            if profile.exclude_flood_overlay && inputs.in_flood_zone(place) == Some(true) {
+                failed_mask |= FLOOD_BIT;
             }
-
-            if let (Some(limit), Some(m)) = (profile.supermarket_limit_m(), b.supermarket_walk_m)
-                && m > limit
-            {
-                failed_mask |= 1u32 << 24;
-            }
-
-            let u_noise = noise_curve.evaluate(b.arterial_noise_db);
-            let u_stop = stop_curve.evaluate(b.nearest_stop_walk_m);
-            let u_flood = (1.0 - b.flood_risk).clamp(0.0, 1.0);
-
-            // Exact door-to-anchor score for this building, across every enabled anchor (weighted),
-            // replacing the suburb-centroid commute result.
-            let (mut u_sum, mut w_sum) = (0.0f32, 0.0f32);
-            for (anchor, minutes) in profile.anchors.iter().zip(commutes.iter()).filter(|(a, _)| a.enabled) {
+            for (anchor, minutes) in profile.anchors.iter().zip(commutes).filter(|(a, _)| a.enabled) {
                 let minutes = minutes[idx];
                 if anchor.violates_max(minutes) {
-                    failed_mask |= 1u32 << 26;
+                    failed_mask |= COMMUTE_BIT;
                 }
-                u_sum += anchor.weight * anchor.utility_for_minutes(minutes);
-                w_sum += anchor.weight;
+                blend.add(mode, anchor.weight, anchor.utility_for_minutes(minutes));
             }
-
-            let context_score = match parent {
-                Some(si) => Some(suburb_scores[si].score),
-                None => {
-                    let mut terms: Vec<(f32, f32)> = Vec::with_capacity(4);
-                    if w_sum > 1e-6 {
-                        terms.push((w_sum, u_sum / w_sum));
-                    }
-                    for rel in profile.landmark_relations.iter().filter(|r| r.enabled) {
-                        let (u, _, failed) = rel.evaluate(b.centroid);
-                        if failed {
-                            failed_mask |= 1u32 << 27;
-                        }
-                        terms.push((rel.weight, u));
-                    }
-                    (!terms.is_empty()).then(|| combine_weighted(&terms, profile.aggregation))
+            for rel in profile.landmark_relations.iter().filter(|r| r.enabled) {
+                let (u, _, failed) = rel.evaluate(at);
+                if failed {
+                    failed_mask |= LANDMARK_BIT;
                 }
+                blend.add(mode, rel.weight, u);
+            }
+            let mut score = match &solo {
+                Some(term) => match term.read(inputs, place) {
+                    Some(r) => term.utility(r.raw),
+                    None => return CellScoreVisual::NO_DATA,
+                },
+                None => blend.score(mode),
             };
-
-            let mut score = if let Some(solo) = profile.solo_factor
-                && solo < profile.factors.len()
-            {
-                let f = &profile.factors[solo];
-                match f.metric {
-                    FactorMetric::QuietnessNoise => u_noise,
-                    FactorMetric::TransitStopWalk => u_stop,
-                    FactorMetric::SupermarketWalk => match b.supermarket_walk_m {
-                        Some(m) => f.curve.evaluate(m),
-                        None => return CellScoreVisual::NO_DATA,
-                    },
-                    _ => match parent.and_then(|si| suburb_raw_metric(&suburbs.suburbs[si], f.metric)) {
-                        Some(raw) => f.curve.evaluate(raw),
-                        None => return CellScoreVisual::NO_DATA,
-                    },
-                }
-            } else {
-                let has_anchor = w_sum > 1e-6;
-                let local_terms = [
-                    (noise_weight, u_noise),
-                    (0.28, u_stop),
-                    match (market, b.supermarket_walk_m) {
-                        (Some(f), Some(m)) => (market_weight, f.curve.evaluate(m)),
-                        _ => (0.0, 1.0),
-                    },
-                    // The built-in flood outlines only cover the inner suburbs.
-                    (if parent.is_some() { 0.10 } else { 0.0 }, u_flood),
-                    if has_anchor { (0.10, u_sum / w_sum) } else { (0.0, 1.0) },
-                ];
-                let local_score = combine_weighted(&local_terms, profile.aggregation);
-                match context_score {
-                    Some(c) => combine_weighted(&[(0.58, c), (0.42, local_score)], profile.aggregation),
-                    None => local_score,
-                }
-            };
-
-            apply_user_polygons(b.centroid, user_polygons, &mut score, &mut failed_mask);
-
+            apply_user_polygons(at, inputs.zones, &mut score, &mut failed_mask);
             CellScoreVisual { score, failed_mask }
         })
+        .collect()
+}
+
+pub fn evaluate_suburbs(
+    inputs: &ScoreInputs,
+    profile: &ScoringProfile,
+    routing_cache: &AnchorRoutingCache,
+) -> Vec<CellScoreVisual> {
+    let commutes = routing_cache.minutes_to_suburbs(inputs.suburbs, profile, inputs.transit);
+    evaluate(inputs, profile, &commutes, inputs.suburbs.len(), Place::Suburb)
+}
+
+pub fn evaluate_buildings(
+    inputs: &ScoreInputs,
+    profile: &ScoringProfile,
+    routing_cache: &AnchorRoutingCache,
+) -> Vec<CellScoreVisual> {
+    let commutes = routing_cache.minutes_to_buildings(inputs.buildings, profile, inputs.transit);
+    evaluate(inputs, profile, &commutes, inputs.buildings.len(), Place::Building)
+}
+
+fn dataset_name(id: &str) -> String {
+    match id {
+        "osm_melbourne" => "OpenStreetMap".into(),
+        "ptv_gtfs" => "PTV timetable".into(),
+        other => other.into(),
+    }
+}
+
+/// Marks 0 to 1 spread over the span of the colour ramps, and back.
+pub fn mark_to_shade(mark: f32) -> f32 {
+    let (lo, hi) = SEQUENTIAL_RANGE;
+    lo + (hi - lo) * mark
+}
+
+pub fn shade_to_mark(shade: f32) -> f32 {
+    let (lo, hi) = SEQUENTIAL_RANGE;
+    ((shade - lo) / (hi - lo)).clamp(0.0, 1.0)
+}
+
+/// Colour places by one metric alone: its mark where known, grey elsewhere.
+pub fn metric_visuals(inputs: &ScoreInputs, column: &MetricColumn, buildings: bool) -> Vec<CellScoreVisual> {
+    let mark = |v: Option<f32>| match v {
+        Some(v) => CellScoreVisual { score: mark_to_shade(column.spec.utility(v)), failed_mask: 0 },
+        None => CellScoreVisual::NO_DATA,
+    };
+    if !buildings {
+        return (0..inputs.suburbs.len()).map(|i| mark(column.at_suburb(i))).collect();
+    }
+    let parent = |i: usize| inputs.buildings.parent_suburb_indices.get(i).copied().flatten();
+    (0..inputs.buildings.len())
+        .into_par_iter()
+        .map(|i| mark(column.at_home(i, parent(i))))
         .collect()
 }
 
@@ -995,282 +1174,187 @@ fn commute_provenance(anchor: &PersonalAnchor, transit: &TransitNetwork) -> &'st
     }
 }
 
-fn suburb_provenance(suburb: &SuburbRecord, f: &FactorConfig) -> (String, FreshnessStatus) {
-    match &suburb.figures_from {
-        _ if !f.metric.is_estimate() && suburb.supermarket_walk_m.is_some() => {
-            (f.dataset_id.clone(), FreshnessStatus::Fresh)
-        }
-        Some(from) if *from != suburb.name => (format!("estimate for {from}"), FreshnessStatus::Estimate),
-        _ => (ESTIMATE_SOURCE.into(), FreshnessStatus::Estimate),
+/// Share out the score among the rows: how much each decides, and how many points it costs.
+fn attribute(rows: &mut [InspectorRow], mode: AggregationMode) {
+    let total: f32 = rows.iter().map(|r| r.share).sum();
+    if total <= 1e-6 {
+        rows.iter_mut().for_each(|r| r.share = 0.0);
+        return;
+    }
+    let mut blend = Blend::default();
+    for r in rows.iter() {
+        blend.add(mode, r.share, r.score_100 / 100.0);
+    }
+    let missing = 1.0 - blend.score(mode);
+    // Each row's pull away from a perfect mark, in the terms of the mean being used.
+    let pull = |r: &InspectorRow| {
+        let u = r.score_100 / 100.0;
+        r.share
+            * match mode {
+                AggregationMode::PowerMean { p } if p.abs() < 1e-4 => -u.max(MARK_FLOOR).ln(),
+                AggregationMode::PowerMean { p } => (1.0 - u.max(MARK_FLOOR).powf(p)).abs(),
+                _ => 1.0 - u,
+            }
+    };
+    let pulls: Vec<f32> = rows.iter().map(pull).collect();
+    let all: f32 = pulls.iter().sum();
+    for (r, p) in rows.iter_mut().zip(pulls) {
+        r.share /= total;
+        r.points_lost = if all > 1e-6 { 100.0 * missing * p / all } else { 0.0 };
     }
 }
 
-/// Produce a full human-readable breakdown for the right-hand Swiss-GIS Inspector panel.
-pub fn explain_suburb(
-    suburb: &SuburbRecord,
-    visual: CellScoreVisual,
+/// How a place got its score, row by row. For a building, `building_rows` are the things known at
+/// its own door and `context_rows` those that hold for the suburb as a whole.
+pub fn explain(
+    inputs: &ScoreInputs,
+    place: Place,
     profile: &ScoringProfile,
-    transit: &TransitNetwork,
     routing_cache: &AnchorRoutingCache,
-    user_polygons: &[UserPolygon],
 ) -> ScoreBreakdown {
-    let mut context_rows = Vec::new();
+    let at = inputs.position(place);
+    let suburb_index = match place {
+        Place::Suburb(i) => Some(i),
+        Place::Building(i) => inputs.buildings.parent_suburb_indices.get(i).copied().flatten(),
+    };
+    let suburb = suburb_index.map(|i| &inputs.suburbs.suburbs[i]);
+    let building = match place {
+        Place::Building(i) => Some(&inputs.buildings.buildings[i]),
+        Place::Suburb(_) => None,
+    };
     let mut failed_reasons = Vec::new();
-
-    for f in &profile.factors {
-        if !f.enabled {
-            continue;
-        }
-        let Some(raw) = suburb_raw_metric(suburb, f.metric) else { continue };
-        let u = f.curve.evaluate(raw);
-        let failed = f.hard_min.is_some_and(|mn| raw < mn) || f.hard_max.is_some_and(|mx| raw > mx);
-        if failed {
-            failed_reasons.push(format!("{} ({:.0} {}) outside dealbreaker", f.name, raw, f.unit));
-        }
-        let raw_display = match f.metric {
-            FactorMetric::MedianRent2Br => format!("${:.0}/wk", raw),
-            FactorMetric::CrimeSafety => format!("{:.0}/100k", raw),
-            FactorMetric::TreeCanopy => format!("{:.0}%", raw),
-            FactorMetric::QuietnessNoise => format!("{:.0} dB", raw),
-            FactorMetric::SupermarketWalk => format!("{:.0} m", raw),
-            _ => format!("{:.0} {}", raw, f.unit),
-        };
-        let (provenance, freshness) = suburb_provenance(suburb, f);
-        context_rows.push(InspectorRow {
-            label: f.name.clone(),
-            raw_display,
-            score_100: u * 100.0,
-            scale_tag: "Suburb",
-            provenance,
-            freshness,
-            failed,
-        });
-    }
+    // Rows in order, each with whether it was measured at the place itself.
+    let mut rows: Vec<(bool, InspectorRow)> = Vec::new();
 
     let mut commute_summary = None;
-    for (ai, anchor) in profile.anchors.iter().enumerate() {
-        if !anchor.enabled {
-            continue;
-        }
-        if let Some(raptor) = routing_cache.raptors.get(ai) {
-            // The trip shown is the one from the address whose time is typical of the suburb.
-            let typical = suburb_minutes(suburb, anchor.mode, raptor, transit);
-            let from = suburb
-                .samples
-                .iter()
-                .copied()
-                .find(|&pt| transit.minutes_for_mode(raptor, anchor.mode, pt) == typical)
-                .unwrap_or(suburb.centroid);
-            let itin = transit.travel_time_for_mode(raptor, anchor.mode, from);
-            let failed = anchor.violates_max(itin.total_minutes);
-            if failed {
-                failed_reasons.push(format!(
-                    "Commute to {} ({:.0}m > {:.0}m max)",
-                    anchor.name,
-                    itin.total_minutes,
-                    anchor.max_minutes.unwrap_or(0.0)
-                ));
+    for (anchor, raptor) in profile.anchors.iter().zip(&routing_cache.raptors).filter(|(a, _)| a.enabled) {
+        // For a suburb, show the trip from the address whose time is typical of it.
+        let from = match suburb.filter(|_| building.is_none()) {
+            Some(s) => {
+                let typical = suburb_minutes(s, anchor.mode, raptor, inputs.transit);
+                let mut addresses = s.samples.iter().copied();
+                addresses
+                    .find(|&pt| inputs.transit.minutes_for_mode(raptor, anchor.mode, pt) == typical)
+                    .unwrap_or(s.centroid)
             }
-            if commute_summary.is_none() {
-                commute_summary = Some(format!("{}: {}", anchor.name, itin.summary));
-            }
-            context_rows.insert(
-                0,
-                InspectorRow {
-                    label: format!("Commute: {}", anchor.name),
-                    raw_display: format!("{:.0} min", itin.total_minutes.round()),
-                    score_100: anchor.utility_for_minutes(itin.total_minutes) * 100.0,
-                    scale_tag: anchor.mode.label(),
-                    provenance: commute_provenance(anchor, transit).into(),
-                    freshness: FreshnessStatus::Fresh,
-                    failed,
-                },
-            );
+            None => at,
+        };
+        let trip = inputs.transit.travel_time_for_mode(raptor, anchor.mode, from);
+        let failed = anchor.violates_max(trip.total_minutes);
+        if failed {
+            failed_reasons.push(format!(
+                "Commute to {} ({:.0} min > {:.0} min max)",
+                anchor.name,
+                trip.total_minutes,
+                anchor.max_minutes.unwrap_or(0.0)
+            ));
         }
-    }
-
-    context_rows.extend(landmark_rows(profile, suburb.centroid, "Suburb"));
-    failed_reasons.extend(landmark_failures(profile, suburb.centroid));
-    failed_reasons.extend(avoid_zone_failures(user_polygons, suburb.centroid));
-
-    if profile.exclude_flood_overlay && suburb.flood_exposure >= 0.30 {
-        failed_reasons.push(format!(
-            "High LSIO flood exposure ({:.0}%)",
-            suburb.flood_exposure * 100.0
+        if commute_summary.is_none() {
+            commute_summary = Some(format!("{}: {}", anchor.name, trip.summary));
+        }
+        let label = if building.is_some() { format!("Door → {}", anchor.name) } else { format!("Commute: {}", anchor.name) };
+        rows.push((
+            true,
+            InspectorRow {
+                label,
+                raw_display: format!("{:.0} min", trip.total_minutes.round()),
+                score_100: anchor.utility_for_minutes(trip.total_minutes) * 100.0,
+                scale_tag: anchor.mode.label(),
+                provenance: commute_provenance(anchor, inputs.transit).into(),
+                freshness: FreshnessStatus::Fresh,
+                failed,
+                share: anchor.weight,
+                points_lost: 0.0,
+                plain: None,
+            },
         ));
     }
 
-    let mut dummy_s = visual.score;
-    let mut dummy_m = visual.failed_mask;
-    let user_zone_note = apply_user_polygons(suburb.centroid, user_polygons, &mut dummy_s, &mut dummy_m);
-
-    ScoreBreakdown {
-        total_score_100: visual.score * 100.0,
-        failed_reasons,
-        building_rows: Vec::new(),
-        context_rows,
-        commute_summary,
-        user_zone_note,
-    }
-}
-
-/// Produce a split `BUILDING-SCALE` vs `INHERITED CONTEXT` breakdown for a clicked building!
-pub fn explain_building(
-    b: &crate::buildings::BuildingFootprint,
-    parent_suburb: Option<&SuburbRecord>,
-    visual: CellScoreVisual,
-    profile: &ScoringProfile,
-    transit: &TransitNetwork,
-    routing_cache: &AnchorRoutingCache,
-    user_polygons: &[UserPolygon],
-) -> ScoreBreakdown {
-    let noise_curve = ResponseCurve::LinearClamped {
-        min: 46.0,
-        max: 74.0,
-        invert: true,
-    };
-    let stop_curve = ResponseCurve::Decay {
-        free_zone: 120.0,
-        scale: 420.0,
-        power: 1.3,
-    };
-
-    let mut failed_reasons = Vec::new();
-    let noise_limit = profile.noise_limit_db().filter(|mx| b.arterial_noise_db > *mx);
-    let noise_fail = noise_limit.is_some();
-    if let Some(mx) = noise_limit {
-        failed_reasons.push(format!("Road noise {:.1} dB > {mx:.0} dB max", b.arterial_noise_db));
-    }
-    let flood_fail = parent_suburb.is_some() && profile.exclude_flood_overlay && b.flood_risk > 0.55;
-    if flood_fail {
-        failed_reasons.push("Inside LSIO Flood Overlay".into());
-    }
-
-    let mut building_rows = vec![
-        InspectorRow {
-            label: "Road Noise (modelled)".into(),
-            raw_display: format!("{:.1} dB", b.arterial_noise_db),
-            score_100: noise_curve.evaluate(b.arterial_noise_db) * 100.0,
-            scale_tag: "Building",
-            provenance: "osm_melbourne".into(),
-            freshness: FreshnessStatus::Fresh,
-            failed: noise_fail,
-        },
-        InspectorRow {
-            label: "Nearest Transit Stop".into(),
-            raw_display: format!("{:.0} m", b.nearest_stop_walk_m.round()),
-            score_100: stop_curve.evaluate(b.nearest_stop_walk_m) * 100.0,
-            scale_tag: "Building",
-            provenance: b.nearest_stop_name.clone(),
-            freshness: FreshnessStatus::Fresh,
-            failed: false,
-        },
-    ];
-    if let (Some(f), Some(m)) = (profile.supermarket(), b.supermarket_walk_m) {
-        let failed = profile.supermarket_limit_m().is_some_and(|mx| m > mx);
+    for f in profile.factors.iter().filter(|f| f.enabled) {
+        let term = Term::new(f, inputs.metrics);
+        let Some(r) = term.read(inputs, place) else { continue };
+        let failed = term.violates(r.raw);
+        let shown = term.show(r.raw);
         if failed {
-            failed_reasons.push(format!("Supermarket {m:.0} m > {:.0} m max", f.hard_max.unwrap_or(0.0)));
+            failed_reasons.push(format!("{} ({shown}) outside your limit", term.name()));
         }
-        building_rows.push(InspectorRow {
-            label: "Nearest Supermarket".into(),
-            raw_display: format!("{:.0} m", m.round()),
-            score_100: f.curve.evaluate(m) * 100.0,
-            scale_tag: "Building",
-            provenance: b.supermarket_name.clone(),
-            freshness: FreshnessStatus::Fresh,
-            failed,
-        });
-    }
-    // The built-in flood outlines only cover the inner suburbs; elsewhere "Clear" would be a guess.
-    if parent_suburb.is_some() {
-        building_rows.push(InspectorRow {
-            label: "Flood Overlay (LSIO)".into(),
-            raw_display: if b.flood_risk > 0.55 { "IN ZONE".into() } else { "Clear".into() },
-            score_100: (1.0 - b.flood_risk) * 100.0,
-            scale_tag: "Building",
-            provenance: "built-in outline".into(),
-            freshness: FreshnessStatus::Fresh,
-            failed: flood_fail,
-        });
-    }
-
-    let mut commute_summary = None;
-    for (ai, anchor) in profile.anchors.iter().enumerate() {
-        if !anchor.enabled {
-            continue;
-        }
-        if let Some(raptor) = routing_cache.raptors.get(ai) {
-            let itin = transit.travel_time_for_mode(raptor, anchor.mode, b.centroid);
-            let failed = anchor.violates_max(itin.total_minutes);
-            if failed {
-                failed_reasons.push(format!(
-                    "{}: {:.0}m > {:.0}m",
-                    anchor.name,
-                    itin.total_minutes,
-                    anchor.max_minutes.unwrap_or(0.0)
-                ));
+        let named = |name: &String| (!name.is_empty()).then(|| name.clone());
+        let provenance = match (term.column, f.metric) {
+            (Some(c), _) => c.provenance_in(suburb_index),
+            (None, FactorMetric::TransitStopWalk) => building.and_then(|b| named(&b.nearest_stop_name)).unwrap_or_default(),
+            (None, FactorMetric::SupermarketWalk) => {
+                building.and_then(|b| named(&b.supermarket_name)).unwrap_or_else(|| dataset_name(&f.dataset_id))
             }
-            if commute_summary.is_none() {
-                commute_summary = Some(itin.summary.clone());
-            }
-            building_rows.insert(
-                0,
-                InspectorRow {
-                    label: format!("Door → {}", anchor.name),
-                    raw_display: format!("{:.0} min", itin.total_minutes.round()),
-                    score_100: anchor.utility_for_minutes(itin.total_minutes) * 100.0,
-                    scale_tag: anchor.mode.label(),
-                    provenance: commute_provenance(anchor, transit).into(),
-                    freshness: FreshnessStatus::Fresh,
-                    failed,
-                },
-            );
-        }
-    }
-
-    let mut context_rows = Vec::new();
-    if let Some(sub) = parent_suburb {
-        for f in &profile.factors {
-            if !f.enabled || !f.metric.is_estimate() {
-                continue;
-            }
-            let Some(raw) = suburb_raw_metric(sub, f.metric) else { continue };
-            let u = f.curve.evaluate(raw);
-            let failed = f.hard_min.is_some_and(|mn| raw < mn) || f.hard_max.is_some_and(|mx| raw > mx);
-            if failed {
-                failed_reasons.push(format!("Suburb {} failed dealbreaker", f.name));
-            }
-            let raw_display = match f.metric {
-                FactorMetric::MedianRent2Br => format!("${:.0}/wk", raw),
-                FactorMetric::CrimeSafety => format!("{:.0}/100k", raw),
-                FactorMetric::TreeCanopy => format!("{:.0}%", raw),
-                _ => format!("{:.0} {}", raw, f.unit),
-            };
-            context_rows.push(InspectorRow {
-                label: f.name.clone(),
-                raw_display,
-                score_100: u * 100.0,
-                scale_tag: "Suburb",
-                provenance: suburb_provenance(sub, f).0,
-                freshness: FreshnessStatus::Estimate,
+            (None, m) if m.is_estimate() => match suburb.and_then(|s| Some((s, s.figures_from.as_ref()?))) {
+                Some((s, from)) if *from != s.name => format!("estimate for {from}"),
+                _ => ESTIMATE_SOURCE.into(),
+            },
+            _ => dataset_name(&f.dataset_id),
+        };
+        rows.push((
+            r.own,
+            InspectorRow {
+                label: term.name().to_owned(),
+                raw_display: shown,
+                score_100: term.utility(r.raw) * 100.0,
+                scale_tag: if building.is_some() && r.own { "Building" } else { "Suburb" },
+                provenance,
+                freshness: f.freshness.clone(),
                 failed,
+                share: f.weight * freshness_weight_scale(&f.freshness, profile.stale_mitigation),
+                points_lost: 0.0,
+                plain: term.column.map(|c| (c.spec.plain)(r.raw)),
+            },
+        ));
+    }
+
+    let tag = if building.is_some() { "Building" } else { "Suburb" };
+    rows.extend(landmark_rows(profile, at, tag).map(|r| (true, r)));
+    failed_reasons.extend(landmark_failures(profile, at));
+    failed_reasons.extend(avoid_zone_failures(inputs.zones, at));
+
+    // Not part of the blend: it either rules a place out or it does not.
+    if let Some(wet) = inputs.in_flood_zone(place) {
+        let failed = wet && profile.exclude_flood_overlay;
+        if failed {
+            failed_reasons.push(match place {
+                Place::Building(_) => "Inside a flood overlay".into(),
+                Place::Suburb(_) => "Large parts are inside a flood overlay".into(),
             });
         }
+        if building.is_some() {
+            rows.push((
+                true,
+                InspectorRow {
+                    label: "Flood Overlay".into(),
+                    raw_display: if wet { "IN ZONE".into() } else { "Clear".into() },
+                    score_100: if wet { 0.0 } else { 100.0 },
+                    scale_tag: "Building",
+                    provenance: inputs.metrics.flood().map_or("built-in outline".into(), MetricColumn::provenance),
+                    freshness: FreshnessStatus::Fresh,
+                    failed,
+                    share: 0.0,
+                    points_lost: 0.0,
+                    plain: None,
+                },
+            ));
+        }
     }
 
-    // Landmark dealbreakers are evaluated at the parent suburb and inherited by its buildings, or at
-    // the building itself where there is no parent.
-    let (landmark_at, tag) = parent_suburb.map_or((b.centroid, "Building"), |s| (s.centroid, "Suburb"));
-    context_rows.extend(landmark_rows(profile, landmark_at, tag));
-    failed_reasons.extend(landmark_failures(profile, landmark_at));
-    failed_reasons.extend(avoid_zone_failures(user_polygons, b.centroid));
+    let (owned, mut all): (Vec<bool>, Vec<InspectorRow>) = rows.into_iter().unzip();
+    attribute(&mut all, profile.aggregation);
+    let (mut building_rows, mut context_rows) = (Vec::new(), Vec::new());
+    for (own, row) in owned.into_iter().zip(all) {
+        if building.is_some() && own { building_rows.push(row) } else { context_rows.push(row) }
+    }
 
-    let mut dummy_s = visual.score;
-    let mut dummy_m = visual.failed_mask;
-    let user_zone_note = apply_user_polygons(b.centroid, user_polygons, &mut dummy_s, &mut dummy_m);
-
+    // This profile's own score, whatever the map shows in Solo or a comparison.
+    let counted = building_rows.iter().chain(&context_rows).filter(|r| r.share > 0.0);
+    let (n, lost) = counted.fold((0, 0.0), |a, r| (a.0 + 1, a.1 + r.points_lost));
+    let (mut score, mut unused_mask) = (if n == 0 { 0.0 } else { (1.0 - lost / 100.0).clamp(0.0, 1.0) }, 0);
+    let user_zone_note = apply_user_polygons(at, inputs.zones, &mut score, &mut unused_mask);
     ScoreBreakdown {
-        total_score_100: visual.score * 100.0,
+        total_score_100: score * 100.0,
         failed_reasons,
         building_rows,
         context_rows,
@@ -1295,6 +1379,16 @@ mod tests {
     use crate::buildings::generate_melbourne_baseline_buildings;
     use crate::suburbs::build_melbourne_suburbs;
 
+    fn inputs<'a>(
+        suburbs: &'a SuburbLayer,
+        buildings: &'a BuildingLayer,
+        transit: &'a TransitNetwork,
+        zones: &'a [UserPolygon],
+    ) -> ScoreInputs<'a> {
+        static NONE: OnceLock<MetricStore> = OnceLock::new();
+        ScoreInputs { suburbs, buildings, transit, metrics: NONE.get_or_init(MetricStore::default), zones }
+    }
+
     #[test]
     fn suburb_and_building_scoring_end_to_end() {
         let suburbs = build_melbourne_suburbs();
@@ -1303,18 +1397,11 @@ mod tests {
         let profile = ScoringProfile::melbourne_balanced();
         let rcache = AnchorRoutingCache::compute(&profile, &transit);
 
-        let sub_scores = evaluate_suburbs(&suburbs, &profile, &transit, &rcache, &[]);
+        let sub_scores = evaluate_suburbs(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache);
         assert_eq!(sub_scores.len(), suburbs.len());
         assert!(sub_scores.iter().all(|s| (0.0..=1.0).contains(&s.score)));
 
-        let b_scores = evaluate_buildings(
-            &buildings,
-            &suburbs,
-            &profile,
-            &transit,
-            &rcache,
-            &[],
-        );
+        let b_scores = evaluate_buildings(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache);
         assert_eq!(b_scores.len(), buildings.len());
         // 42 Napier St, Fitzroy should be high-scoring and pass dealbreakers.
         assert!(b_scores[0].score > 0.65, "42 Napier St score={}", b_scores[0].score);
@@ -1334,9 +1421,9 @@ mod tests {
         far.weight = 0.0;
         profile.anchors.push(far);
         let rcache = AnchorRoutingCache::compute(&profile, &transit);
-        let subs = evaluate_suburbs(&suburbs, &profile, &transit, &rcache, &[]);
+        let subs = evaluate_suburbs(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache);
         assert!(subs.iter().all(|s| s.failed_mask & (1 << 26) != 0));
-        let blds = evaluate_buildings(&buildings, &suburbs, &profile, &transit, &rcache, &[]);
+        let blds = evaluate_buildings(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache);
         assert!(blds.iter().all(|s| s.failed_mask & (1 << 26) != 0));
     }
 
@@ -1364,7 +1451,7 @@ mod tests {
                 .to_vec(),
             notes: String::new(),
         };
-        let score = |z: &[UserPolygon]| evaluate_buildings(&buildings, &suburbs, &profile, &transit, &rcache, z);
+        let score = |z: &[UserPolygon]| evaluate_buildings(&inputs(&suburbs, &buildings, &transit, z), &profile, &rcache);
         let base = score(&[]);
         let avoid = [zone(UserPolygonRole::AvoidExclude)];
         let avoided = score(&avoid);
@@ -1375,7 +1462,7 @@ mod tests {
         assert!((bonus[0].score - base[0].score - 0.05).abs() < 1e-4);
         assert_eq!(bonus[1].score, base[1].score);
 
-        let e = explain_suburb(&suburbs.suburbs[si], base[0], &profile, &transit, &rcache, &avoid);
+        let e = explain(&inputs(&suburbs, &buildings, &transit, &avoid), Place::Suburb(si), &profile, &rcache);
         assert!(e.failed_reasons.iter().any(|r| r.contains("avoid zone")));
         assert!(e.context_rows.iter().any(|r| r.provenance == "Melbourne CBD"));
     }
@@ -1396,7 +1483,7 @@ mod tests {
         profile.landmark_relations.iter_mut().for_each(|r| r.hard_dealbreaker = false);
         profile.anchors[0].max_minutes = None;
         let rcache = AnchorRoutingCache::compute(&profile, &transit);
-        let run = |p: &ScoringProfile| evaluate_buildings(&buildings, &suburbs, p, &transit, &rcache, &[])[0];
+        let run = |p: &ScoringProfile| evaluate_buildings(&inputs(&suburbs, &buildings, &transit, &[]), p, &rcache)[0];
         let base = run(&profile);
         assert_eq!(base.failed_mask, 0);
         let rent = profile.factors.iter().position(|f| f.metric == FactorMetric::MedianRent2Br).unwrap();
@@ -1415,8 +1502,9 @@ mod tests {
         assert!(json.get("max_building_noise_db").is_none());
         json["max_building_noise_db"] = 60.0.into();
         let mut p: ScoringProfile = serde_json::from_value(json).unwrap();
-        p.merge_legacy_noise_limit();
-        assert_eq!(p.noise_limit_db(), Some(60.0));
+        p.upgrade();
+        let quiet = p.factors.iter().find(|f| f.metric == FactorMetric::QuietnessNoise).unwrap();
+        assert_eq!(quiet.hard_max, Some(60.0));
     }
 
     #[test]
@@ -1438,8 +1526,8 @@ mod tests {
             suburbs.suburbs[0].supermarket_walk_m = Some(walk);
             buildings.buildings[0].supermarket_walk_m = Some(walk);
             profile.factors[at[0]].hard_max = limit;
-            let s = evaluate_suburbs(&suburbs, &profile, &transit, &rcache, &[])[0];
-            let b = evaluate_buildings(&buildings, &suburbs, &profile, &transit, &rcache, &[])[0];
+            let s = evaluate_suburbs(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache)[0];
+            let b = evaluate_buildings(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache)[0];
             (s, b)
         };
         let (near, far, over) = (score(200.0, None), score(3_000.0, None), score(3_000.0, Some(1_200.0)));
@@ -1452,12 +1540,13 @@ mod tests {
     fn unknown_suburb_figures_are_left_out_not_guessed() {
         let mut suburbs = build_melbourne_suburbs();
         let transit = TransitNetwork::build_melbourne_default();
+        let buildings = BuildingLayer::new(Vec::new());
         let profile = ScoringProfile::melbourne_balanced();
         let rcache = AnchorRoutingCache::compute(&profile, &transit);
         suburbs.suburbs[0].figures_from = None;
         let mut score = |rent: f32| {
             suburbs.suburbs[0].median_rent_2br = rent;
-            evaluate_suburbs(&suburbs, &profile, &transit, &rcache, &[])[0]
+            evaluate_suburbs(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache)[0]
         };
         let (cheap, dear) = (score(100.0), score(5_000.0));
         assert_eq!((cheap.score, cheap.failed_mask), (dear.score, dear.failed_mask));
@@ -1465,18 +1554,142 @@ mod tests {
 
     #[test]
     fn quietness_slider_drives_building_noise() {
-        let mut p = ScoringProfile::melbourne_balanced();
-        assert!((building_noise_weight(&p) - 0.38).abs() < 1e-4);
-        let f = p.factors.iter_mut().find(|f| f.metric == FactorMetric::QuietnessNoise).unwrap();
-        f.enabled = false;
-        assert_eq!(building_noise_weight(&p), 0.0);
+        let suburbs = build_melbourne_suburbs();
+        let transit = TransitNetwork::build_melbourne_default();
+        let mut buildings = generate_melbourne_baseline_buildings(&suburbs, &transit);
+        let mut profile = ScoringProfile::melbourne_balanced();
+        let rcache = AnchorRoutingCache::compute(&profile, &transit);
+        let at = profile.factors.iter().position(|f| f.metric == FactorMetric::QuietnessNoise).unwrap();
+        let mut cost_of_noise = |weight: f32, enabled: bool| {
+            (profile.factors[at].weight, profile.factors[at].enabled) = (weight, enabled);
+            let mut score = |db: f32| {
+                buildings.buildings[0].arterial_noise_db = db;
+                evaluate_buildings(&inputs(&suburbs, &buildings, &transit, &[]), &profile, &rcache)[0].score
+            };
+            score(50.0) - score(70.0)
+        };
+        let (low, high, off) = (cost_of_noise(0.1, true), cost_of_noise(0.4, true), cost_of_noise(0.4, false));
+        assert!(high > low && low > 0.01, "{low} {high}");
+        assert_eq!(off, 0.0);
+    }
+
+    fn blend(terms: &[(f32, f32)], mode: AggregationMode) -> f32 {
+        let mut b = Blend::default();
+        terms.iter().for_each(|&(w, u)| b.add(mode, w, u));
+        b.score(mode)
+    }
+
+    const MODES: [AggregationMode; 4] = [
+        AggregationMode::ArithmeticMean,
+        AggregationMode::MazziottaPareto,
+        AggregationMode::PowerMean { p: 0.0 },
+        AggregationMode::PowerMean { p: -1.0 },
+    ];
+
+    #[test]
+    fn stricter_averages_punish_one_bad_factor_more() {
+        let uneven = MODES.map(|m| blend(&[(0.5, 0.95), (0.5, 0.05)], m));
+        assert!(uneven.windows(2).all(|w| w[0] > w[1]), "{uneven:?}");
+        for m in MODES {
+            assert!((blend(&[(0.2, 0.6), (0.7, 0.6)], m) - 0.6).abs() < 1e-3, "even marks keep their value");
+            assert_eq!(blend(&[], m), 0.5);
+        }
     }
 
     #[test]
-    fn non_compensatory_penalizes_weak_factor() {
-        let terms = [(0.5, 0.95), (0.5, 0.05)];
-        let arith = combine_weighted(&terms, AggregationMode::ArithmeticMean);
-        let geom = combine_weighted(&terms, AggregationMode::PowerMean { p: 0.0 });
-        assert!(geom < arith, "geom={geom} should be < arith={arith}");
+    fn inspector_rows_add_up_to_the_score() {
+        let suburbs = build_melbourne_suburbs();
+        let transit = TransitNetwork::build_melbourne_default();
+        let buildings = generate_melbourne_baseline_buildings(&suburbs, &transit);
+        for mode in MODES {
+            let profile = ScoringProfile { aggregation: mode, ..ScoringProfile::melbourne_balanced() };
+            let rcache = AnchorRoutingCache::compute(&profile, &transit);
+            let inputs = inputs(&suburbs, &buildings, &transit, &[]);
+            for i in [0, 3, 7] {
+                let e = explain(&inputs, Place::Building(i), &profile, &rcache);
+                let rows = || e.building_rows.iter().chain(&e.context_rows);
+                let (share, lost) = rows().fold((0.0, 0.0), |a, r| (a.0 + r.share, a.1 + r.points_lost));
+                assert!((share - 1.0).abs() < 1e-3);
+                assert!((100.0 - lost - e.total_score_100).abs() < 0.2, "{mode:?}: {lost} vs {}", e.total_score_100);
+                assert!(rows().all(|r| r.points_lost >= 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn limits_keep_their_meaning_on_another_scale() {
+        use crate::metrics::tests::VIEW;
+        let mut f = ScoringProfile::melbourne_balanced().factors[0].clone();
+        f.curve = ResponseCurve::LinearClamped { min: 50.0, max: 90.0, invert: false };
+        (f.hard_min, f.hard_max) = (Some(70.0), None);
+        let view = MetricColumn { spec: &VIEW, vintage: String::new(), remarks: Vec::new(), suburbs: Vec::new(), buildings: Vec::new() };
+        assert_eq!(f.limits(None), (Some(70.0), None));
+        let (min, max) = f.limits(Some(&view));
+        let half = VIEW.curve.value_at(0.5).unwrap();
+        assert_eq!(max, None);
+        assert!((min.unwrap() - half).abs() < 0.01, "half marks on either scale");
+        f.unit = "idx".into();
+        f.hard_max = Some(1_600.0);
+        f.drop_misplaced_limits();
+        assert_eq!((f.hard_min, f.hard_max), (Some(70.0), None), "metres on an index");
+        // Set on the module's scale, it converts back when the module goes.
+        f.set_limits(Some(&view), (Some(half), None));
+        assert!((f.limits(None).0.unwrap() - 70.0).abs() < 0.01);
+        let mut none = f.clone();
+        none.set_limits(Some(&view), (None, None));
+        assert_eq!(none.limit_scale, None);
+        // Where low is good, "at least" turns into "at most".
+        f.curve = ResponseCurve::LinearClamped { min: 0.0, max: 100.0, invert: true };
+        let (min, max) = f.limits(None);
+        assert!(min.is_none() && (max.unwrap() - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn module_metrics_feed_scores_and_their_absence_changes_nothing() {
+        use crate::metrics::tests::{RENT, VIEW};
+        let suburbs = build_melbourne_suburbs();
+        let transit = TransitNetwork::build_melbourne_default();
+        let buildings = generate_melbourne_baseline_buildings(&suburbs, &transit);
+        let mut profile = ScoringProfile::melbourne_balanced();
+        let rcache = AnchorRoutingCache::compute(&profile, &transit);
+        let none = MetricStore::default();
+        let run = |p: &ScoringProfile, m: &MetricStore| {
+            evaluate_buildings(&ScoreInputs { metrics: m, ..inputs(&suburbs, &buildings, &transit, &[]) }, p, &rcache)
+        };
+        let before = run(&profile, &none);
+        profile.offer([&VIEW, &RENT]);
+        profile.offer([&VIEW, &RENT]);
+        let view = profile.factors.iter().position(|f| f.id == "test_view").unwrap();
+        assert_eq!(view, profile.factors.len() - 1, "offered once; rent already has a factor");
+        profile.factors[view].enabled = true;
+        assert_eq!(run(&profile, &none)[0].score, before[0].score, "no data, no effect");
+
+        let mut values = vec![100.0; buildings.len()];
+        values[1] = 0.0;
+        values[2] = f32::NAN;
+        let mut column = MetricColumn { spec: &VIEW, vintage: String::new(), remarks: Vec::new(), suburbs: Vec::new(), buildings: values };
+        let store = MetricStore::new(vec![column.clone()]);
+        let after = run(&profile, &store);
+        assert!(after[0].score > before[0].score && after[1].score < before[1].score);
+        assert_eq!(after[2].score, before[2].score, "unknown here, so skipped here");
+        profile.solo_factor = Some(view);
+        let solo = run(&profile, &store);
+        assert!(solo[0].score > 0.99 && solo[2].is_no_data());
+        // A figure for the suburb does not stand in for a building's missing one, unless there are only
+        // figures for suburbs.
+        column.suburbs = vec![50.0; suburbs.len()];
+        assert!(run(&profile, &MetricStore::new(vec![column.clone()]))[2].is_no_data());
+        column.buildings.clear();
+        assert!((run(&profile, &MetricStore::new(vec![column]))[2].score - 0.5).abs() < 1e-4);
+
+        // Real rent replaces the built-in estimate, limits included.
+        profile.solo_factor = None;
+        let dear = MetricColumn { spec: &RENT, vintage: String::new(), remarks: Vec::new(), suburbs: vec![790.0; suburbs.len()], buildings: Vec::new() };
+        let store = MetricStore::new(vec![dear]);
+        let rent = run(&profile, &store);
+        assert!(rent.iter().all(|s| s.is_failed()) && rent[0].score < before[0].score);
+        let inputs = ScoreInputs { metrics: &store, ..inputs(&suburbs, &buildings, &transit, &[]) };
+        let e = explain(&inputs, Place::Building(0), &profile, &rcache);
+        assert!(e.context_rows.iter().any(|r| r.label == "Test Rent" && r.raw_display == "$790/wk" && r.failed));
     }
 }

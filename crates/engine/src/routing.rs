@@ -74,6 +74,9 @@ pub struct TransitStop {
     /// Indices into `TransitNetwork::lines` of the lines that pick up here.
     pub lines: Vec<u32>,
     pub coord: LatLon,
+    /// Whether a wheelchair can board, where the timetable says.
+    #[serde(default)]
+    pub step_free: Option<bool>,
 }
 
 /// Where the network came from.
@@ -369,6 +372,7 @@ impl TransitNetwork {
                 mode,
                 lines: Vec::new(),
                 coord: LatLon::new(lat, lon),
+                step_free: None,
             });
             idx
         };
@@ -586,6 +590,7 @@ impl TransitNetwork {
                     mode: TransitMode::Train,
                     lines: Vec::new(),
                     coord: at,
+                    step_free: None,
                 });
                 seq.push((idx, minutes + (km / 0.75) as f32 + 0.7));
             }
@@ -613,6 +618,7 @@ impl TransitNetwork {
                 ),
                 peak_gap_min: Some(gap_min),
                 day_gap_min: Some(gap_min),
+                night_gap_min: None,
                 shapes: vec![stop_ids.iter().map(|&s| stops[s as usize].coord).collect()],
             });
             let both = vec![true; stop_ids.len()];

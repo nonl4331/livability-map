@@ -7,16 +7,17 @@ use livability_engine::isochrone::{SurfaceGrid, TimeSurface};
 use livability_engine::region::RegionManifest;
 use livability_engine::routing::{ModeSet, TransitNetwork};
 use livability_engine::scoring::{
-    AnchorRoutingCache, ScoringProfile, evaluate_buildings, evaluate_suburbs,
+    AnchorRoutingCache, ScoreInputs, ScoringProfile, evaluate_buildings, evaluate_suburbs,
 };
 use livability_engine::storage::{AppPaths, init_region_db, init_user_db};
 use livability_engine::suburbs::{SuburbLayer, build_melbourne_suburbs};
 use livability_ingest::coordinator::{CoordinatorState, run_worker_once, serve_coordinator};
+use livability_ingest::melbourne::import_custom_geojson;
 use livability_ingest::map_details::write_map_details;
-use livability_ingest::offline_map::download_offline_map;
 use livability_ingest::osm_extract::EXTRACT_URL;
+use livability_ingest::offline_map::download_offline_map;
 use livability_ingest::{PoliteClientConfig, PoliteHttpClient, init_cache_index_db};
-use livability_ingest::melbourne::{import_custom_geojson, sync_melbourne_region};
+use livability_modules::{MODULES, load_metrics, refresh, sync_region};
 use livability_ingest::staleness::load_region_freshness;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -52,6 +53,25 @@ enum Commands {
         /// Allow downloading the extract (~95 MB) if it is not cached.
         #[arg(long)]
         online: bool,
+    },
+    /// List the optional measurements and what they add.
+    Modules,
+    /// Work out the optional measurements again without syncing the rest.
+    Measure {
+        /// Only this one, as named by `modules`.
+        module: Option<String>,
+        /// Allow downloads of anything not cached yet.
+        #[arg(long)]
+        online: bool,
+    },
+    /// Print every measurement of every suburb as CSV.
+    Export,
+    /// Put a file you downloaded yourself into the cache, in place of fetching its address.
+    CacheFile {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        path: PathBuf,
     },
     /// Inspect dataset freshness & staleness flags from melbourne.db.
     CheckStaleness {
@@ -155,7 +175,7 @@ fn main() -> Result<()> {
                 anyhow::bail!("Unsupported region '{region}' in v1 (supported: melbourne)");
             }
             let t0 = Instant::now();
-            let report = sync_melbourne_region(&paths, online)?;
+            let report = sync_region(&paths, online)?;
             println!(
                 "Synced region '{}' in {:.2}s: {} suburbs, {} buildings ({} live OSM), {} transit stops",
                 report.region_id,
@@ -182,6 +202,49 @@ fn main() -> Result<()> {
             let client = PoliteHttpClient::open(&paths.cache_index_db, &paths.cache_raw_dir, config)?;
             let extract = client.fetch_cached(EXTRACT_URL, None, 21 * 86_400)?;
             println!("{}\nSaved {}", write_map_details(&extract.bytes, &path)?, path.display());
+        }
+        Commands::Modules => {
+            for m in MODULES {
+                println!("{:<16} {}\n{:17}{}", m.id, m.name, "", m.about);
+                for s in m.metrics {
+                    println!("{:17}- {} ({})", "", s.name, s.source);
+                }
+            }
+        }
+        Commands::Measure { module, online } => {
+            for note in refresh(&paths, online, module.as_deref())? {
+                println!("  • {note}");
+            }
+        }
+        Commands::Export => {
+            let conn = init_region_db(&paths.region_db("melbourne"))?;
+            let suburbs = SuburbLayer::load_from_db(&conn)?;
+            let buildings = BuildingLayer::load_from_db(&conn, &suburbs, None, MAX_BUILDINGS)?;
+            let metrics = load_metrics(&conn, &buildings, suburbs.len());
+            let transit = load_transit(&paths.region_db("melbourne"))?;
+            let inputs =
+                ScoreInputs { suburbs: &suburbs, buildings: &buildings, transit: &transit, metrics: &metrics, zones: &[] };
+            let profiles = ScoringProfile::builtin_presets();
+            let scores: Vec<_> = profiles
+                .iter()
+                .map(|p| evaluate_suburbs(&inputs, p, &AnchorRoutingCache::compute(p, &transit)))
+                .collect();
+            let ids = metrics.columns().iter().map(|c| c.spec.id.to_owned());
+            let header: Vec<String> = ids.chain(profiles.iter().map(|p| format!("score_{}", p.id))).collect();
+            println!("suburb,council,{},notes", header.join(","));
+            for (i, s) in suburbs.suburbs.iter().enumerate() {
+                let values = metrics.columns().iter().map(|c| c.at_suburb(i).map_or(String::new(), |v| format!("{v:.2}")));
+                let marks = scores.iter().map(|v| if v[i].is_no_data() { String::new() } else { format!("{:.1}", v[i].score * 100.0) });
+                let notes = metrics.columns().iter().filter_map(|c| Some(format!("{}: {}", c.spec.id, c.remark(Some(i))?)));
+                let notes = notes.collect::<Vec<_>>().join("; ");
+                println!("{},{},{},\"{notes}\"", s.name, s.lga, values.chain(marks).collect::<Vec<_>>().join(","));
+            }
+        }
+        Commands::CacheFile { url, path } => {
+            let client = PoliteHttpClient::open(&paths.cache_index_db, &paths.cache_raw_dir, PoliteClientConfig::default())?;
+            let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            client.put_local_cache_entry(&url, &bytes, None, 180 * 86_400)?;
+            println!("Cached {} bytes for {url}", bytes.len());
         }
         Commands::CheckStaleness { region } => {
             let manifest = RegionManifest::melbourne_default()?;
@@ -273,23 +336,23 @@ fn main() -> Result<()> {
             let lines: usize = [15.0, 30.0, 45.0, 60.0].iter().map(|m| surface.contour(&grid, *m).len()).sum();
             println!("Travel-time surface, {lines} contour lines: {:.0} ms", t_surface.elapsed().as_secs_f64() * 1000.0);
 
+            let metrics = match db_path.exists() {
+                true => load_metrics(&init_region_db(&db_path)?, &buildings, suburbs.len()),
+                false => Default::default(),
+            };
+            println!("Optional measurements: {}", metrics.columns().len());
+            let inputs =
+                ScoreInputs { suburbs: &suburbs, buildings: &buildings, transit: &transit, metrics: &metrics, zones: &[] };
             let t_sub = Instant::now();
-            let sub_scores = evaluate_suburbs(&suburbs, &profile, &transit, &rcache, &[]);
+            let sub_scores = evaluate_suburbs(&inputs, &profile, &rcache);
             let sub_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
 
             let t_bld = Instant::now();
-            let bld_scores = evaluate_buildings(
-                &buildings,
-                &suburbs,
-                &profile,
-                &transit,
-                &rcache,
-                &[],
-            );
+            let bld_scores = evaluate_buildings(&inputs, &profile, &rcache);
             let bld_ms = t_bld.elapsed().as_secs_f64() * 1000.0;
 
             let t_again = Instant::now();
-            let _ = evaluate_buildings(&buildings, &suburbs, &profile, &transit, &rcache, &[]);
+            let _ = evaluate_buildings(&inputs, &profile, &rcache);
             let again_ms = t_again.elapsed().as_secs_f64() * 1000.0;
 
             let mean_sub = sub_scores.iter().map(|s| s.score).sum::<f32>() / sub_scores.len() as f32;

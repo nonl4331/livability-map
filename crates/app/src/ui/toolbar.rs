@@ -178,6 +178,8 @@ pub fn draw_toolbar(ctx: &egui::Context, state: &mut AppState, p: &SwissPalette)
                     state.toggle_split();
                 }
 
+                super::feature_manager::draw_tools_menu(ui, state);
+
                 // Right-aligned status & toggles
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if swiss_toggle_button(
@@ -237,7 +239,9 @@ pub fn draw_toolbar(ctx: &egui::Context, state: &mut AppState, p: &SwissPalette)
 
                     // Clickable Staleness badge -> Data Manager modal
                     let flagged = state.flagged_dataset_count();
-                    let (badge_txt, badge_color) = if flagged == 0 {
+                    let (badge_txt, badge_color) = if state.outdated_metrics() > 0 {
+                        ("Sync needed".to_string(), p.warn_amber)
+                    } else if flagged == 0 {
                         ("Fresh".to_string(), p.ok_green)
                     } else {
                         (format!("▲ {flagged}"), p.warn_amber)
@@ -254,7 +258,10 @@ pub fn draw_toolbar(ctx: &egui::Context, state: &mut AppState, p: &SwissPalette)
                             .stroke(Stroke::new(1.0_f32, badge_color))
                             .corner_radius(CornerRadius::same(2)),
                         )
-                        .on_hover_text("Open Data Manager & Freshness Audit")
+                        .on_hover_text(match state.outdated_metrics() {
+                            0 => "Open Data Manager & Freshness Audit".to_owned(),
+                            n => format!("{n} measurements were made by an earlier version and are not in use. Sync in Data Manager to work them out again."),
+                        })
                         .clicked()
                     {
                         state.show_data_manager = true;

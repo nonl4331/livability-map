@@ -1,3 +1,4 @@
+use crate::features::Layer;
 use crate::state::{AppState, LeftTab, MapTool};
 use crate::theme::{
     SwissPalette, fit_label, rgb32, section_header, swiss_slider, swiss_toggle_button,
@@ -6,11 +7,12 @@ use crate::ui::map_overlays::{mode_color, zone_color};
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Stroke};
 use livability_engine::anchors::TravelMode;
 use livability_engine::freshness::FreshnessStatus;
+use livability_engine::metrics::{LimitHint, MetricSpec, Pillar};
 use livability_engine::isochrone::travel_time_rgb;
 use livability_engine::overlays::{ColorPalette, DIVERGING_HALF_SPAN, OverlayKind, SEQUENTIAL_RANGE, semantic_5band_rgb};
 use livability_engine::routing::{ModeSet, TransitMode};
 use livability_engine::tiles::MapTheme;
-use livability_engine::scoring::{AggregationMode, FactorMetric, ProfileCompareMode};
+use livability_engine::scoring::{AggregationMode, FactorMetric, ProfileCompareMode, shade_to_mark};
 use livability_engine::user_store::export_profile_json;
 
 /// 272px left panel. `Scoring` decides what is a good place, `Map` how the map looks, and `Lines`
@@ -83,6 +85,7 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
         let cur_name = format!("{}{star}", state.active_profile().name);
         egui::ComboBox::from_id_salt("profile_select")
             .selected_text(cur_name)
+            .height(320.0)
             .width(124.0)
             .truncate()
             .show_ui(ui, |ui| {
@@ -189,9 +192,11 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
         section_header(ui, p, "FACTORS & DEALBREAKERS", Some("S = Solo"));
         {
             need_recompute |= draw_aggregation(ui, state, p);
+            let metrics = state.metrics.clone();
+            let mut remove = None;
             let prof = state.active_profile_mut();
             if ui
-                .checkbox(&mut prof.exclude_flood_overlay, "Exclude LSIO Flood Overlay (Hard)")
+                .checkbox(&mut prof.exclude_flood_overlay, "Exclude Flood Overlays (Hard)")
                 .changed()
             {
                 need_recompute = true;
@@ -212,11 +217,22 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
                         1 => p.warn_amber,
                         _ => p.err_red,
                     };
-                    ui.label(egui::RichText::new("●").size(8.5).color(dot_col))
-                        .on_hover_text(format!("{} — {}", f.dataset_id, f.freshness.label()));
+                    let column = metrics.for_factor(f.metric);
+                    let is_extra = matches!(f.metric, FactorMetric::Extra(_));
+                    let missing = is_extra && column.is_none();
+                    let about = match column {
+                        Some(c) => format!("{}\n{}", c.spec.about, c.provenance()),
+                        None if missing => "Its module is switched off or has no data, so it does not count.".into(),
+                        None => f.freshness.label(),
+                    };
+                    ui.label(egui::RichText::new("●").size(8.5).color(if missing { p.border } else { dot_col }))
+                        .on_hover_text(&about);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if is_extra && ui.small_button("×").on_hover_text("Take this factor off the list").clicked() {
+                            remove = Some(i);
+                        }
                         let solo = ui
-                            .add_enabled_ui(f.enabled, |ui| swiss_toggle_button(ui, p, "S", is_solo))
+                            .add_enabled_ui(f.enabled && !missing, |ui| swiss_toggle_button(ui, p, "S", is_solo))
                             .inner;
                         if solo.on_hover_text("Show only this factor on the map").clicked() {
                             prof.solo_factor = if is_solo { None } else { Some(i) };
@@ -229,7 +245,10 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
                                 .color(p.ink_muted),
                         );
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            fit_label(ui, egui::RichText::new(&f.name).size(10.2));
+                            // The same name as in the Inspector.
+                            let name = column.map_or(f.name.as_str(), |c| c.spec.name);
+                            let name = egui::RichText::new(name).size(10.2);
+                            fit_label(ui, if missing { name.color(p.ink_muted) } else { name }).on_hover_text(about);
                         });
                     });
                 });
@@ -239,44 +258,55 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
                         if swiss_slider(ui, p, &mut f.weight, 0.0..=0.50, 112.0).changed() {
                             need_recompute = true;
                         }
-                        let unit = f.unit.clone();
-                        for (limit, sign) in [(&mut f.hard_min, "≥ "), (&mut f.hard_max, "≤ ")] {
-                            if let Some(v) = limit
-                                && ui
-                                    .add(
-                                        egui::DragValue::new(v)
-                                            .range(0.0..=99_999.0)
-                                            .prefix(sign)
-                                            .suffix(format!(" {unit}")),
-                                    )
-                                    .on_hover_text("Dealbreaker limit (drag or click to edit)")
-                                    .changed()
-                            {
-                                need_recompute = true;
+                        let column = metrics.for_factor(f.metric);
+                        let (unit, mut limits) = (f.scale(column).unit, f.limits(column));
+                        let before = limits;
+                        for (limit, sign) in [(&mut limits.0, "≥ "), (&mut limits.1, "≤ ")] {
+                            if let Some(v) = limit {
+                                let edit = egui::DragValue::new(v)
+                                    .range(0.0..=99_999.0)
+                                    .max_decimals(1)
+                                    .prefix(sign)
+                                    .suffix(format!(" {unit}"));
+                                ui.add(edit).on_hover_text("Dealbreaker limit (drag or click to edit)");
                             }
                         }
-                        // These two have one limit for both suburbs and buildings.
+                        // Built-in factors with one limit for suburbs and buildings alike, then whatever
+                        // the measurement itself suggests.
                         let limit = match f.metric {
-                            FactorMetric::QuietnessNoise => Some(("Fail anywhere louder than a limit", 72.0)),
-                            FactorMetric::SupermarketWalk => {
-                                Some(("Fail anywhere further than a limit from a big supermarket", 1200.0))
-                            }
-                            _ => None,
+                            FactorMetric::QuietnessNoise => Some(LimitHint { start: 72.0, is_max: true }),
+                            FactorMetric::SupermarketWalk => Some(LimitHint { start: 1200.0, is_max: true }),
+                            _ => column.and_then(|c| c.spec.limit),
                         };
-                        if let Some((add_hint, start)) = limit {
-                            let (label, hint, next) = match f.hard_max {
+                        if let Some(l) = limit {
+                            let slot = if l.is_max { &mut limits.1 } else { &mut limits.0 };
+                            let (label, hint, next) = match slot {
                                 Some(_) => ("×", "Remove the limit", None),
-                                None => ("+ Limit", add_hint, Some(start)),
+                                None => ("+ Limit", "Rule out places beyond a limit you set", Some(l.start)),
                             };
                             if ui.small_button(label).on_hover_text(hint).clicked() {
-                                f.hard_max = next;
-                                need_recompute = true;
+                                *slot = next;
                             }
+                        }
+                        if limits != before {
+                            f.set_limits(column, limits);
+                            need_recompute = true;
                         }
                     });
                 }
             }
+            if let Some(i) = remove {
+                prof.factors.remove(i);
+                prof.solo_factor = match prof.solo_factor {
+                    Some(s) if s == i => None,
+                    Some(s) if s > i => Some(s - 1),
+                    s => s,
+                };
+                need_recompute = true;
+            }
         }
+
+        need_recompute |= draw_add_factor(ui, state, p);
 
         // --- Personal anchors ---
         section_header(ui, p, "PERSONAL ANCHORS", Some("Arrive 8-9 am"));
@@ -429,30 +459,95 @@ fn draw_scoring_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette, b
     }
 }
 
-/// Livability or travel time: what the map is shaded by.
+/// Menu of measurements that the profile does not use yet. Returns true when one was added.
+fn draw_add_factor(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette) -> bool {
+    let used: Vec<FactorMetric> = state.active_profile().factors.iter().map(|f| f.metric).collect();
+    let free: Vec<&'static MetricSpec> =
+        state.metrics.columns().iter().map(|c| c.spec).filter(|s| !used.contains(&s.metric())).collect();
+    if free.is_empty() {
+        return false;
+    }
+    let mut added = None;
+    ui.menu_button(egui::RichText::new("+ Add a factor").size(10.5), |ui| {
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for pillar in Pillar::ALL {
+                let mut list = free.iter().filter(|s| s.pillar == pillar).peekable();
+                if list.peek().is_none() {
+                    continue;
+                }
+                ui.label(egui::RichText::new(pillar.label()).size(9.5).strong().color(p.ink_muted));
+                for spec in list {
+                    if ui.button(spec.name).on_hover_text(format!("{}\n{}", spec.about, spec.source)).clicked() {
+                        added = Some(*spec);
+                        ui.close_menu();
+                    }
+                }
+            }
+        });
+    });
+    let Some(spec) = added else { return false };
+    let freshness = state.freshness_of(spec.id);
+    let mut factor = spec.factor();
+    (factor.enabled, factor.freshness) = (true, freshness);
+    state.active_profile_mut().factors.push(factor);
+    true
+}
+
+/// What the map is shaded by: the score, travel time, or one measurement.
 fn draw_shading_choice(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette) {
     section_header(ui, p, "SHADE THE MAP BY", None);
     let by_time = state.overlays.shades_travel_time();
+    let has_metrics = !state.metrics.columns().is_empty();
+    let current = state.shaded_metric().map(|c| c.spec);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let width = ui.available_width() / 2.0;
-        for (time, label, hint) in [
-            (false, "Livability", "Scores from the Scoring tab"),
-            (true, "Travel time", "Minutes to one of your anchors"),
-        ] {
-            let on = by_time == time;
+        let choices = [
+            ("Livability", "Scores from the Scoring tab", !by_time && current.is_none()),
+            ("Travel time", "Minutes to one of your anchors", by_time),
+            ("One figure", "A single measurement, such as noise or rent", current.is_some()),
+        ];
+        let shown = if has_metrics { 3 } else { 2 };
+        let width = ui.available_width() / shown as f32;
+        for (i, (label, hint, on)) in choices.into_iter().take(shown).enumerate() {
             let (fill, ink) = if on { (p.accent_bg, p.accent_fg) } else { (p.bg_inset, p.ink_primary) };
             let button = egui::Button::new(egui::RichText::new(label).size(11.0).color(ink))
                 .fill(fill)
                 .stroke(Stroke::new(1.0_f32, if on { p.accent_bg } else { p.border }))
                 .corner_radius(CornerRadius::ZERO);
-            if ui.add_sized(egui::vec2(width, 21.0), button).on_hover_text(hint).clicked() {
-                state.overlays.set_shade_travel_time(time);
+            if ui.add_sized(egui::vec2(width, 21.0), button).on_hover_text(hint).clicked() && !on {
+                state.overlays.metric = None;
+                state.overlays.set_shade_travel_time(i == 1);
+                if i == 2 {
+                    let first = state.metrics.for_factor(FactorMetric::QuietnessNoise).or(state.metrics.columns().first().map(|c| &**c));
+                    state.overlays.metric = first.map(|c| c.spec.id.to_owned());
+                }
             }
         }
     });
     if by_time {
         draw_travel_settings(ui, state, p);
+    } else if let Some(spec) = current {
+        let mut chosen = spec.id;
+        egui::ComboBox::from_id_salt("shade_metric")
+            .selected_text(spec.name)
+            .width(ui.available_width() - 8.0)
+            .height(420.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for pillar in Pillar::ALL {
+                    let list: Vec<_> = state.metrics.columns().iter().filter(|c| c.spec.pillar == pillar).collect();
+                    if !list.is_empty() {
+                        ui.label(egui::RichText::new(pillar.label()).size(9.5).strong().color(p.ink_muted));
+                    }
+                    for c in list {
+                        ui.selectable_value(&mut chosen, c.spec.id, c.spec.name).on_hover_text(c.spec.about);
+                    }
+                }
+            });
+        if chosen != spec.id {
+            state.overlays.metric = Some(chosen.to_owned());
+        }
+        ui.add(egui::Label::new(egui::RichText::new(spec.about).size(9.5).color(p.ink_muted)).wrap());
     }
 }
 
@@ -573,6 +668,30 @@ fn draw_map_tab(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette) {
         }
     }
 
+    let extra: Vec<(&'static str, &'static Layer)> =
+        state.features.active().filter_map(|f| Some((f.id, f.layer.as_ref()?))).collect();
+    if !extra.is_empty() {
+        section_header(ui, p, "EXTRA LAYERS", None);
+        for (id, layer) in extra {
+            let mut on = state.features.layers_on.contains(id);
+            if ui.checkbox(&mut on, egui::RichText::new(layer.label).size(10.8)).changed() {
+                if on {
+                    state.features.layers_on.insert(id.to_owned());
+                } else {
+                    state.features.layers_on.remove(id);
+                }
+            }
+            for (colour, meaning) in layer.key.iter().filter(|_| on) {
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    let (mark, _) = ui.allocate_exact_size(egui::vec2(16.0, 3.0), egui::Sense::hover());
+                    ui.painter().rect_filled(mark, CornerRadius::ZERO, *colour);
+                    ui.label(egui::RichText::new(*meaning).size(9.8).color(p.ink_muted));
+                });
+            }
+        }
+    }
+
     if let Some(i) = move_up_idx {
         state.overlays.move_up(i);
     }
@@ -628,17 +747,23 @@ fn draw_colour_settings(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalett
 fn draw_aggregation(ui: &mut egui::Ui, state: &mut AppState, p: &SwissPalette) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        let is_geom = matches!(state.active_profile().aggregation, AggregationMode::PowerMean { .. });
+        ui.spacing_mut().item_spacing.x = 3.0;
         ui.label(egui::RichText::new("Average").size(10.0).color(p.ink_muted));
-        let strict = swiss_toggle_button(ui, p, "Geometric (Strict)", is_geom);
-        if strict.on_hover_text("One bad factor drags the whole score down").clicked() && !is_geom {
-            state.active_profile_mut().aggregation = AggregationMode::PowerMean { p: 0.0 };
-            changed = true;
-        }
-        let plain = swiss_toggle_button(ui, p, "Arithmetic", !is_geom);
-        if plain.on_hover_text("Good factors can make up for bad ones").clicked() && is_geom {
-            state.active_profile_mut().aggregation = AggregationMode::ArithmeticMean;
-            changed = true;
+        let now = state.active_profile().aggregation;
+        for (mode, label, hint) in [
+            (AggregationMode::PowerMean { p: 0.0 }, "Strict", "Geometric mean: one bad factor drags the whole score down"),
+            (
+                AggregationMode::MazziottaPareto,
+                "Balanced",
+                "Mazziotta-Pareto: the plain average, less a penalty for being uneven",
+            ),
+            (AggregationMode::ArithmeticMean, "Plain", "Arithmetic mean: good factors can make up for bad ones"),
+        ] {
+            let on = std::mem::discriminant(&now) == std::mem::discriminant(&mode);
+            if swiss_toggle_button(ui, p, label, on).on_hover_text(hint).clicked() && !on {
+                state.active_profile_mut().aggregation = mode;
+                changed = true;
+            }
         }
     });
     changed
@@ -756,6 +881,7 @@ fn draw_legend(ui: &mut egui::Ui, state: &AppState, p: &SwissPalette) {
     let pass = state.overlays.pass_bar;
     let palette = state.overlays.palette;
     let (lo, hi) = SEQUENTIAL_RANGE;
+    let metric_title: String;
     let (title, steps, ticks): (&str, Vec<Color32>, Vec<String>) = if travel {
         let limit = state.overlays.travel.limit_min;
         let dark = state.theme == MapTheme::Dark;
@@ -777,6 +903,27 @@ fn draw_legend(ui: &mut egui::Ui, state: &AppState, p: &SwissPalette) {
                 .to_vec(),
             ["FRESH", "AGING", "STALE", "EXPIRED"].map(String::from).to_vec(),
         )
+    } else if let Some(c) = state.shaded_metric() {
+        // The value at each point of the ramp; bands have no single one, so they get words.
+        let at = |shade: f32| match c.spec.curve.value_at(shade_to_mark(shade)) {
+            Some(v) => c.spec.show(v),
+            None if shade < 0.45 => "worse".into(),
+            None if shade < 0.75 => String::new(),
+            None => "better".into(),
+        };
+        metric_title = c.spec.name.to_uppercase();
+        let steps = if palette == ColorPalette::Semantic5Band {
+            [0.35, 0.56, 0.68, 0.78, 0.90].map(|v| rgb32(semantic_5band_rgb(v))).to_vec()
+        } else {
+            (0..10).map(|i| state.overlays.palette.rgb(lo + (hi - lo) * (i as f32 + 0.5) / 10.0, pass / 100.0)).map(rgb32).collect()
+        };
+        let ticks = if palette == ColorPalette::Semantic5Band {
+            // Where the five bands meet.
+            [0.50, 0.64, 0.74, 0.84].map(at).to_vec()
+        } else {
+            [lo, (lo + hi) / 2.0, hi].map(at).to_vec()
+        };
+        (&metric_title, steps, ticks)
     } else if state.is_diff() {
         (
             "PROFILE DIFF (A − B)",
@@ -811,7 +958,7 @@ fn draw_legend(ui: &mut egui::Ui, state: &AppState, p: &SwissPalette) {
 
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).size(9.5).strong().color(p.ink_muted));
-        if !state.is_diff() && !audit && !travel {
+        if !state.is_diff() && !audit && !travel && state.metric_fill.is_none() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new("/// = Dealbreaker").size(9.0).monospace().color(p.ink_muted));
             });
@@ -826,10 +973,13 @@ fn draw_legend(ui: &mut egui::Ui, state: &AppState, p: &SwissPalette) {
     }
     ui.painter().rect_stroke(bar, CornerRadius::ZERO, Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
     let banded = ticks.len() == steps.len();
+    let at_edges = ticks.len() + 1 == steps.len();
     let n = ticks.len();
     for (i, t) in ticks.iter().enumerate() {
         let (x, align) = if banded {
             (bar.min.x + w * (i as f32 + 0.5), egui::Align2::CENTER_TOP)
+        } else if at_edges {
+            (bar.min.x + w * (i as f32 + 1.0), egui::Align2::CENTER_TOP)
         } else if i == 0 {
             (bar.min.x, egui::Align2::LEFT_TOP)
         } else if i + 1 == n {

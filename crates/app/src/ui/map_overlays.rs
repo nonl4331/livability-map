@@ -9,6 +9,7 @@ use livability_engine::custom_layers::CustomShape;
 use livability_engine::geo::{BoundingBox, LatLon, circle_ring, haversine_km};
 use livability_engine::overlays::{OverlayKind, ResolvedScale};
 use livability_engine::routing::TransitMode;
+use livability_engine::scoring::{FactorMetric, Place};
 use livability_engine::user_store::UserPolygonRole;
 
 const INK: Color32 = Color32::from_rgb(0x11, 0x11, 0x10);
@@ -33,6 +34,10 @@ pub fn draw_map_vector_overlays(
 ) {
     let map_rect = view.rect;
     let camera = view.camera;
+    // From here the whole city is a few pixels wide, and its lines only make spikes.
+    if camera.zoom < 6.0 {
+        return;
+    }
     let vp = [map_rect.width(), map_rect.height()];
     let to_pos = |ll: LatLon| -> Pos2 {
         let pt = camera.lat_lon_to_screen(ll, vp);
@@ -83,10 +88,14 @@ pub fn draw_map_vector_overlays(
             }
             OverlayKind::FloodOverlay => {
                 let col = p.ink_primary.gamma_multiply(alpha);
-                for fz in &state.flood_zones {
-                    let pts = project(&fz.polygon);
-                    draw_hatch(painter, map_rect, &pts, 8.0, Stroke::new(1.0_f32, col.gamma_multiply(0.7)));
-                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.2_f32, col)));
+                let seen = camera.visible_bbox(vp);
+                let step = if camera.zoom < 12.0 { 16.0 } else { 8.0 };
+                for area in &state.flood_zones {
+                    let rings = visible_rings(area, &seen, &project);
+                    draw_hatch(painter, map_rect, &rings, step, Stroke::new(1.0_f32, col.gamma_multiply(0.7)));
+                    for ring in rings {
+                        painter.add(egui::Shape::closed_line(ring, Stroke::new(1.2_f32, col)));
+                    }
                 }
             }
             OverlayKind::TransitNetwork => {
@@ -157,6 +166,13 @@ pub fn draw_map_vector_overlays(
             }
             OverlayKind::UserAnnotations => {
                 draw_annotations(painter, map_rect, state, p, alpha, &project, &mut labels);
+            }
+        }
+    }
+    if state.overlays.overlays_enabled {
+        for f in state.features.active().filter(|f| state.features.layers_on.contains(f.id)) {
+            if let Some(layer) = &f.layer {
+                (layer.draw)(painter, view, state, p);
             }
         }
     }
@@ -353,13 +369,12 @@ fn push_suburb_labels(
     }
     for (idx, sub) in state.suburbs.suburbs.iter().enumerate() {
         let timed = state.travel_map.as_ref().filter(|_| state.overlays.shades_travel_time());
-        let score = match (timed, state.suburb_scores.get(idx)) {
-            (Some(map), _) => match map.suburb_minutes.get(idx) {
+        let score = match timed {
+            Some(map) => match map.suburb_minutes.get(idx) {
                 Some(m) if m.is_finite() => format!("{m:.0} min"),
                 _ => "—".into(),
             },
-            (None, Some(&v)) => state.score_text(v),
-            (None, None) => continue,
+            None => state.shade_text(Place::Suburb(idx)),
         };
         let prio = if state.selection == Selection::Suburb(idx) { 1 } else { 5 };
         labels.push(prio, to_pos(sub.centroid), format!("{} {score}", sub.name.to_uppercase()), 9.5);
@@ -596,6 +611,9 @@ fn draw_hover_tooltip(
         ResolvedScale::Building if state.hover_building_idx.is_some() => state.hover_building_idx.and_then(|bi| {
             let b = state.buildings.buildings.get(bi)?;
             let v = *state.building_scores.get(bi)?;
+            if let Some(c) = state.shaded_metric() {
+                return Some(format!("{} · {}: {}", b.address, c.spec.name, state.shade_text(Place::Building(bi))));
+            }
             Some(format!(
                 "{} · {} · {:.0} dB · {:.0} m to stop{}",
                 b.address,
@@ -609,7 +627,14 @@ fn draw_hover_tooltip(
         _ => state.hover_suburb_idx.and_then(|si| {
             let s = state.suburbs.suburbs.get(si)?;
             let v = *state.suburb_scores.get(si)?;
-            let rent = if s.has_figures() {
+            if let Some(c) = state.shaded_metric() {
+                return Some(format!("{} · {}: {}", s.name, c.spec.name, state.shade_text(Place::Suburb(si))));
+            }
+            let measured = state.metrics.for_factor(FactorMetric::MedianRent2Br);
+            let rent = if let Some(c) = measured {
+                let from = c.remark(Some(si)).map_or(String::new(), |r| format!(" ({r})"));
+                c.at_suburb(si).map_or("no rent figures".into(), |v| format!("2BR median ${v:.0}/wk{from}"))
+            } else if s.has_figures() {
                 format!("2BR about ${:.0}/wk", s.median_rent_2br)
             } else {
                 "no rent or crime figures".into()
@@ -797,22 +822,44 @@ fn clip_segment(r: Rect, a: Pos2, b: Pos2) -> Option<(f32, f32)> {
 }
 
 /// Diagonal hatch clipped to the polygon itself (concave shapes included).
-fn draw_hatch(painter: &egui::Painter, clip: Rect, pts: &[Pos2], step: f32, stroke: Stroke) {
-    for seg in hatch_segments(clip, pts, step) {
+/// The rings of an area that can be seen, on screen. Its parts may lie far apart, so each counts for
+/// itself. A hole is left out only when it is too small to see or off the screen, like its area there.
+fn visible_rings(area: &livability_engine::metrics::Outline, seen: &BoundingBox, project: &dyn Fn(&[LatLon]) -> Vec<Pos2>) -> Vec<Vec<Pos2>> {
+    let rings = area.iter().filter(|r| BoundingBox::from_points(r).intersects(seen));
+    let mut out: Vec<Vec<Pos2>> = rings.map(|r| project(r)).collect();
+    for ring in &mut out {
+        // Corners closer together than a pixel only cost time.
+        let mut last = Pos2::new(f32::NAN, 0.0);
+        ring.retain(|q| {
+            let keep = !((*q - last).length() < 1.5);
+            if keep {
+                last = *q;
+            }
+            keep
+        });
+    }
+    // Specks would only blur the picture.
+    out.retain(|r| r.len() >= 3 && Rect::from_points(r).size().max_elem() >= 3.0);
+    out
+}
+
+/// Hatch an area, leaving out its holes.
+fn draw_hatch(painter: &egui::Painter, clip: Rect, rings: &[Vec<Pos2>], step: f32, stroke: Stroke) {
+    for seg in hatch_segments(clip, rings, step) {
         painter.line_segment(seg, stroke);
     }
 }
 
-fn hatch_segments(clip: Rect, pts: &[Pos2], step: f32) -> Vec<[Pos2; 2]> {
+fn hatch_segments(clip: Rect, rings: &[Vec<Pos2>], step: f32) -> Vec<[Pos2; 2]> {
     let key = |q: &Pos2| q.x + q.y;
-    let lo = pts.iter().map(key).fold(f32::INFINITY, f32::min).max(clip.min.x + clip.min.y);
-    let hi = pts.iter().map(key).fold(f32::NEG_INFINITY, f32::max).min(clip.max.x + clip.max.y);
+    let lo = rings.iter().flatten().map(key).fold(f32::INFINITY, f32::min).max(clip.min.x + clip.min.y);
+    let hi = rings.iter().flatten().map(key).fold(f32::NEG_INFINITY, f32::max).min(clip.max.x + clip.max.y);
     let mut out = Vec::new();
     let mut c = (lo / step).ceil() * step;
     while c < hi {
         let mut hits: Vec<Pos2> = Vec::new();
-        for i in 0..pts.len() {
-            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        for (a, b) in rings.iter().flat_map(|r| r.iter().zip(r.iter().cycle().skip(1))) {
+            let (a, b) = (*a, *b);
             let (fa, fb) = (key(&a) - c, key(&b) - c);
             if (fa < 0.0) != (fb < 0.0) {
                 hits.push(a + (b - a) * (fa / (fa - fb)));
@@ -921,11 +968,22 @@ mod tests {
         let u = [(0., 0.), (40., 0.), (40., 60.), (60., 60.), (60., 0.), (100., 0.), (100., 100.), (0., 100.)]
             .map(|(x, y)| Pos2::new(x, y));
         let clip = Rect::from_min_max(Pos2::ZERO, Pos2::new(200.0, 200.0));
-        let segs = hatch_segments(clip, &u, 8.0);
+        let segs = hatch_segments(clip, &[u.to_vec()], 8.0);
         assert!(!segs.is_empty());
         for [a, b] in segs {
             let mid = a + (b - a) * 0.5;
             assert!(!(mid.x > 40.5 && mid.x < 59.5 && mid.y < 59.5), "hatch in notch at {mid:?}");
+        }
+        // Parts of one area far apart: the second is in view, the first is not.
+        let part = |lat: f64| [(0.0, 0.0), (0.0, 0.01), (0.01, 0.01), (0.01, 0.0)].map(|(y, x)| LatLon::new(lat + y, 145.0 + x)).to_vec();
+        let seen = BoundingBox::from_points(&part(-37.8));
+        let flat = |r: &[LatLon]| r.iter().map(|p| Pos2::new((p.lon * 1e4) as f32, (p.lat * 1e4) as f32)).collect();
+        assert_eq!(visible_rings(&vec![part(-37.6), part(-37.8)], &seen, &flat).len(), 1);
+        // A square with a square hole.
+        let square = |lo: f32, hi: f32| [(lo, lo), (hi, lo), (hi, hi), (lo, hi)].map(|(x, y)| Pos2::new(x, y)).to_vec();
+        for [a, b] in hatch_segments(clip, &[square(0.0, 100.0), square(30.0, 70.0)], 8.0) {
+            let mid = a + (b - a) * 0.5;
+            assert!(![mid.x, mid.y].iter().all(|v| (30.5..69.5).contains(v)), "hatch in the hole at {mid:?}");
         }
     }
 

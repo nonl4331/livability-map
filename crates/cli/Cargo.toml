@@ -9,5 +9,6 @@ anyhow.workspace = true
 clap.workspace = true
 livability-engine.workspace = true
 livability-ingest.workspace = true
+livability-modules.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

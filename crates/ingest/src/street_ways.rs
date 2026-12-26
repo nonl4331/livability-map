@@ -14,6 +14,7 @@ pub(crate) struct StreetWay {
     pub refs: Vec<i64>,
     kind: StreetKind,
     flags: u8,
+    stress: u8,
     residential: bool,
 }
 
@@ -32,6 +33,7 @@ pub(crate) fn street_way(way: &osmpbf::Way) -> Option<StreetWay> {
         refs,
         kind,
         flags,
+        stress: riding_stress(kind, tag),
         residential: matches!(tag("highway"), Some("residential" | "living_street")),
     })
 }
@@ -91,6 +93,38 @@ fn usable_by<'a>(tag: impl Fn(&str) -> Option<&'a str>) -> Option<(StreetKind, u
     (flags != 0).then_some((kind, flags))
 }
 
+/// Level of traffic stress for riders, 1 (anyone) to 4 (few), from the kind of street, its speed
+/// limit, its width and any bike lane. A reading of the published method, not a survey.
+fn riding_stress<'a>(kind: StreetKind, tag: impl Fn(&str) -> Option<&'a str>) -> u8 {
+    use StreetKind::*;
+    if kind == Path {
+        return 1;
+    }
+    let lane = |v: &str| {
+        ["cycleway", "cycleway:left", "cycleway:right", "cycleway:both"].iter().any(|k| tag(k) == Some(v))
+    };
+    if lane("track") || lane("separate") {
+        return 1;
+    }
+    let usual = match kind {
+        Path | Service | Local => 50.0,
+        Tertiary | Secondary | Primary => 60.0,
+        Trunk | Motorway => 80.0,
+    };
+    let limit: f32 = tag("maxspeed").and_then(|v| v.parse().ok()).unwrap_or(usual);
+    let lanes: u32 = tag("lanes").and_then(|v| v.parse().ok()).unwrap_or(2);
+    match kind {
+        Service | Local => if limit <= 50.0 { 1 } else { 3 },
+        _ if limit <= 30.0 => 1,
+        Tertiary if limit <= 40.0 => 2,
+        _ if lane("lane") && limit <= 50.0 && lanes <= 3 => 2,
+        _ if lane("lane") && limit <= 60.0 => 3,
+        Tertiary if limit <= 50.0 && lanes <= 2 => 3,
+        _ if limit <= 40.0 => 3,
+        _ => 4,
+    }
+}
+
 /// Cut ways into straight pieces between the points where they meet or bend.
 pub(crate) fn build_streets(ways: &[StreetWay], nodes: &Nodes) -> StreetGraph {
     // Points used more than once are where ways meet.
@@ -105,6 +139,7 @@ pub(crate) fn build_streets(ways: &[StreetWay], nodes: &Nodes) -> StreetGraph {
         metres: f32,
         kind: StreetKind,
         flags: u8,
+        stress: u8,
     }
     let pieces: Vec<Piece> = ways
         .par_iter()
@@ -125,7 +160,7 @@ pub(crate) fn build_streets(ways: &[StreetWay], nodes: &Nodes) -> StreetGraph {
                     if keep[i] {
                         if run[from].0 != run[i].0 {
                             let ends = [run[from], run[i]];
-                            out.push(Piece { ends, metres: length as f32, kind: w.kind, flags: w.flags });
+                            out.push(Piece { ends, metres: length as f32, kind: w.kind, flags: w.flags, stress: w.stress });
                         }
                         (from, length) = (i, 0.0);
                     }
@@ -150,7 +185,8 @@ pub(crate) fn build_streets(ways: &[StreetWay], nodes: &Nodes) -> StreetGraph {
             metres: p.metres,
             kind: p.kind as u8,
             flags: p.flags,
-            _pad: [0; 2],
+            stress: p.stress,
+            _pad: 0,
         })
         .collect();
     drop_walking_islands(&mut edges, points.len());
@@ -192,6 +228,20 @@ mod tests {
     }
 
     #[test]
+    fn bike_lanes_and_low_limits_make_streets_calmer() {
+        let stress = |kind, tags: &[(&str, &'static str)]| {
+            riding_stress(kind, |k| tags.iter().find(|t| t.0 == k).map(|t| t.1))
+        };
+        assert_eq!(stress(StreetKind::Path, &[]), 1);
+        assert_eq!(stress(StreetKind::Local, &[]), 1);
+        assert_eq!(stress(StreetKind::Primary, &[]), 4);
+        assert_eq!(stress(StreetKind::Primary, &[("cycleway:left", "track")]), 1);
+        assert_eq!(stress(StreetKind::Secondary, &[("cycleway", "lane")]), 3);
+        assert_eq!(stress(StreetKind::Secondary, &[("cycleway", "lane"), ("maxspeed", "40")]), 2);
+        assert_eq!(stress(StreetKind::Tertiary, &[("maxspeed", "40")]), 2);
+    }
+
+    #[test]
     fn who_may_use_a_way() {
         let all = WALK | RIDE_OUT | RIDE_BACK | DRIVE_OUT | DRIVE_BACK;
         assert_eq!(flags(&[("highway", "residential")]), Some(all));
@@ -219,7 +269,7 @@ mod tests {
         ] {
             nodes.push(id, lat, lon);
         }
-        let way = |refs: &[i64]| StreetWay { refs: refs.to_vec(), kind: StreetKind::Local, flags: WALK, residential: true };
+        let way = |refs: &[i64]| StreetWay { refs: refs.to_vec(), kind: StreetKind::Local, flags: WALK, stress: 1, residential: true };
         let g = build_streets(&[way(&[1, 2, 3]), way(&[4, 2, 5]), way(&[6, 7])], &nodes);
         assert_eq!((g.nodes(), g.edge_count()), (7, 5));
         let p = |id| nodes.get(id).unwrap();

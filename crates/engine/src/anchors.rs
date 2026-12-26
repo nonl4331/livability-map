@@ -74,7 +74,7 @@ impl PersonalAnchor {
 pub enum LandmarkRelationKind {
     /// Closer is better (free zone `0..ideal_km`, decays beyond).
     Proximity { ideal_km: f32, decay_km: f32 },
-    /// Farther than `min_km` is better (e.g. avoid airport noise).
+    /// Farther than `min_km` is better (e.g. a busy landmark).
     AvoidanceBuffer { min_km: f32, clear_km: f32 },
     /// Sweet-spot ring: ideal inside `[low_km, high_km]`, penalized inside and outside.
     SweetSpotBand {
@@ -138,21 +138,6 @@ impl LandmarkRelation {
                 enabled: true,
                 hard_dealbreaker: false,
                 show_on_map: true,
-            },
-            Self {
-                id: "airport_avoid".into(),
-                label: "Avoid Airport Noise (> 6 km)".into(),
-                landmark_id: "mel_airport".into(),
-                landmark_name: "Melbourne Airport".into(),
-                landmark_coord: LatLon::new(-37.6690, 144.8410),
-                kind: LandmarkRelationKind::AvoidanceBuffer {
-                    min_km: 6.0,
-                    clear_km: 14.0,
-                },
-                weight: 0.08,
-                enabled: true,
-                hard_dealbreaker: true,
-                show_on_map: false,
             },
             Self {
                 id: "bay_proximity".into(),
@@ -238,10 +223,16 @@ mod tests {
         assert!((u_cbd - 1.0).abs() < 1e-4, "u_cbd={u_cbd}, dist={dist}");
         assert!(!failed);
 
-        // Near airport (< 6 km) should fail AvoidanceBuffer hard dealbreaker.
-        let near_airport = LatLon::new(-37.6800, 144.8500);
-        let (u_air, _, failed_air) = rels[1].evaluate(near_airport);
-        assert!(u_air < 0.05);
-        assert!(failed_air);
+        // Inside an avoidance buffer is a hard failure.
+        let airport = LatLon::new(-37.6690, 144.8410);
+        let keep_away = LandmarkRelation {
+            landmark_coord: airport,
+            kind: LandmarkRelationKind::AvoidanceBuffer { min_km: 6.0, clear_km: 14.0 },
+            hard_dealbreaker: true,
+            ..rels[0].clone()
+        };
+        let (u_near, _, failed_near) = keep_away.evaluate(LatLon::new(-37.6800, 144.8500));
+        assert!(u_near < 0.05 && failed_near);
+        assert!(rels.iter().all(|r| r.landmark_id != "mel_airport"), "aircraft belong to the noise figure");
     }
 }

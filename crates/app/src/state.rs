@@ -1,3 +1,4 @@
+use crate::features::FeatureState;
 use crate::render::AsyncTileLoader;
 use crate::theme::rgb32;
 use chrono::Utc;
@@ -9,29 +10,31 @@ use livability_engine::custom_layers::{CustomLayer, load_custom_layers};
 use livability_engine::freshness::{DatasetFreshnessRecord, FreshnessStatus};
 use livability_engine::geo::{LatLon, haversine_km};
 use livability_engine::isochrone::{SurfaceGrid, TimeSurface, travel_time_rgb};
+use livability_engine::metrics::{MetricColumn, Outline, MetricStore, dataset_id, load_shapes};
+use livability_engine::offline_map::OfflineMap;
 use livability_engine::overlays::{OverlayKind, OverlayStack, ResolvedScale, ScaleMode, profile_diff_rgb};
 use livability_engine::region::RegionManifest;
 use livability_engine::routing::{
-    FloodZonePoly, ModeSet, NoiseCorridorLine, RaptorResult, RouteItinerary, TransitMode, TransitNetwork, melbourne_flood_zones,
+    ModeSet, NoiseCorridorLine, RaptorResult, RouteItinerary, TransitMode, TransitNetwork, melbourne_flood_zones,
     melbourne_noise_corridors,
 };
 use livability_engine::scoring::{
-    AnchorRoutingCache, CellScoreVisual, ProfileCompareMode, ScoringProfile, combine_compare_scores,
-    evaluate_buildings, evaluate_suburbs, suburb_minutes,
+    AnchorRoutingCache, CellScoreVisual, Place, ProfileCompareMode, ScoreBreakdown, ScoreInputs,
+    ScoringProfile, combine_compare_scores, evaluate_buildings, evaluate_suburbs, explain, metric_visuals, suburb_minutes,
 };
 use livability_engine::search::{SearchHit, search_in_memory};
 use livability_engine::storage::{AppPaths, init_region_db};
 use livability_engine::streets::{Supermarket, load_supermarkets};
 use livability_engine::suburbs::{SuburbLayer, build_melbourne_suburbs};
-use livability_engine::offline_map::OfflineMap;
 use livability_engine::tiles::{BasemapStyle, CachedBasemapSource, MapTheme, MbtilesTileSource, TileSource};
 use livability_engine::user_store::{
     CompareItemKind, PinnedCompareItem, UserPin, UserPolygon, UserPolygonRole, UserStore,
 };
-use livability_ingest::melbourne::{SyncReport, sync_melbourne_region};
+use livability_ingest::melbourne::SyncReport;
 use livability_ingest::staleness::{freshness_map, load_region_freshness};
+use livability_modules::{load_metrics, metrics_of, sync_region};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -97,6 +100,11 @@ struct SessionSettings {
     profile_id: String,
     compare_profile_id: String,
     compare_mode: ProfileCompareMode,
+    /// Modules and features switched off, and extra map layers switched on.
+    #[serde(default)]
+    off: BTreeSet<String>,
+    #[serde(default)]
+    extra_layers: BTreeSet<String>,
 }
 
 pub struct RegionData {
@@ -106,6 +114,16 @@ pub struct RegionData {
     freshness: Vec<DatasetFreshnessRecord>,
     custom_layers: Vec<CustomLayer>,
     supermarkets: Vec<Supermarket>,
+    metrics: MetricStore,
+    official_flood: Vec<Outline>,
+}
+
+/// The map shaded by one measurement.
+pub struct MetricFill {
+    id: String,
+    revision: (u64, u64),
+    pub suburbs: Arc<Vec<CellScoreVisual>>,
+    pub buildings: Arc<Vec<CellScoreVisual>>,
 }
 
 /// What a [`TravelMap`] was worked out for.
@@ -160,10 +178,18 @@ pub struct AppState {
     pub buildings: Arc<BuildingLayer>,
     pub transit: TransitNetwork,
     pub noise_corridors: Vec<NoiseCorridorLine>,
-    pub flood_zones: Vec<FloodZonePoly>,
+    pub flood_zones: Vec<Outline>,
     pub freshness_records: Vec<DatasetFreshnessRecord>,
     pub custom_layers: Vec<CustomLayer>,
     pub supermarkets: Vec<Supermarket>,
+    /// Everything the modules measured, and the part of it whose modules are switched on.
+    all_metrics: MetricStore,
+    pub metrics: MetricStore,
+    metrics_revision: u64,
+    pub metric_fill: Option<MetricFill>,
+    official_flood: Vec<Outline>,
+    /// Optional parts of the app and what they keep between frames.
+    pub features: FeatureState,
     pub geom_revision: u64,
     pub sync_job: Option<Receiver<SyncResult>>,
     pub sync_notes: Vec<String>,
@@ -180,6 +206,9 @@ pub struct AppState {
     pub travel_map: Option<TravelMap>,
     pub travel_grid: Option<SurfaceGrid>,
     pub suburb_scores: Arc<Vec<CellScoreVisual>>,
+    /// The active profile's scores without Solo or a comparison.
+    pub own_suburb_scores: Arc<Vec<CellScoreVisual>>,
+    pub own_building_scores: Arc<Vec<CellScoreVisual>>,
     pub building_scores: Arc<Vec<CellScoreVisual>>,
     pub score_revision: u64,
     pub last_score_ms: f64,
@@ -235,7 +264,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(ctx: &egui::Context) -> Self {
-        let paths = AppPaths::resolve().expect("resolve app paths");
+        Self::open(ctx, AppPaths::resolve().expect("resolve app paths"))
+    }
+
+    pub fn open(ctx: &egui::Context, paths: AppPaths) -> Self {
         let manifest = RegionManifest::melbourne_default().expect("parse melbourne manifest");
         let _ = paths.ensure_dirs(&manifest.region.id);
 
@@ -266,8 +298,6 @@ impl AppState {
         let tile_loader = AsyncTileLoader::spawn(tile_source, Arc::clone(&offline_mode), ctx.clone());
 
         let noise_corridors = melbourne_noise_corridors();
-        let flood_zones = melbourne_flood_zones();
-
         // Load from local `melbourne.db` if populated, otherwise seed cleanly on first launch.
         let db_path = paths.region_db(&manifest.region.id);
         let RegionData {
@@ -277,9 +307,18 @@ impl AppState {
             freshness: freshness_records,
             custom_layers,
             supermarkets,
+            metrics: all_metrics,
+            official_flood,
         } = load_or_bootstrap_region(&paths, &manifest, &db_path);
 
+        let features = FeatureState::new(
+            session.as_ref().map(|s| s.off.clone()).unwrap_or_default(),
+            session.as_ref().map(|s| s.extra_layers.clone()).unwrap_or_default(),
+        );
+        let metrics = all_metrics.without(&metrics_of(features.off.iter().map(String::as_str)));
+        let flood_zones = flood_outlines(&metrics, &official_flood);
         let mut profiles = ScoringProfile::builtin_presets();
+        profiles.extend(features.presets());
         let mut user_pins = Vec::new();
         let mut user_polygons = Vec::new();
         let mut pinned_compare = Vec::new();
@@ -331,7 +370,7 @@ impl AppState {
         // Apply live freshness status onto all profiles.
         let fmap = freshness_map(&freshness_records);
         for p in &mut profiles {
-            p.apply_dataset_freshness(&fmap);
+            p.apply_dataset_freshness(&fmap, &metrics);
         }
 
         let saved_profiles = profiles
@@ -386,6 +425,12 @@ impl AppState {
             freshness_records,
             custom_layers,
             supermarkets,
+            all_metrics,
+            metrics,
+            metrics_revision: 0,
+            metric_fill: None,
+            official_flood,
+            features,
             geom_revision: 1,
             sync_job: None,
             sync_notes: Vec::new(),
@@ -398,6 +443,8 @@ impl AppState {
             travel_map: None,
             travel_grid: None,
             suburb_scores: Arc::new(Vec::new()),
+            own_suburb_scores: Arc::new(Vec::new()),
+            own_building_scores: Arc::new(Vec::new()),
             building_scores: Arc::new(Vec::new()),
             score_revision: 0,
             last_score_ms: 0.0,
@@ -538,24 +585,170 @@ impl AppState {
         Some(self.transit.travel_time_for_mode(&map.routes, map.key.by, from))
     }
 
+    pub fn inputs(&self) -> ScoreInputs<'_> {
+        ScoreInputs {
+            suburbs: &self.suburbs,
+            buildings: &self.buildings,
+            transit: &self.transit,
+            metrics: &self.metrics,
+            zones: &self.user_polygons,
+        }
+    }
+
+    /// The selected place, if it still exists.
+    pub fn selected_place(&self) -> Option<Place> {
+        match self.selection {
+            Selection::Suburb(i) => (i < self.suburbs.len()).then_some(Place::Suburb(i)),
+            Selection::Building(i) => (i < self.buildings.len()).then_some(Place::Building(i)),
+            Selection::None => None,
+        }
+    }
+
+    /// How a place got its score under the active profile.
+    pub fn explain(&self, place: Place) -> Option<ScoreBreakdown> {
+        let known = match place {
+            Place::Suburb(i) => i < self.suburbs.len(),
+            Place::Building(i) => i < self.buildings.len(),
+        };
+        known.then(|| explain(&self.inputs(), place, self.active_profile(), &self.routing_cache))
+    }
+
+    /// Select a place and move the map there.
+    pub fn show_place(&mut self, place: Place, at: LatLon) {
+        match place {
+            Place::Suburb(i) => {
+                self.selection = Selection::Suburb(i);
+                self.fly_to(at, 13.4, false);
+            }
+            Place::Building(i) => {
+                self.selection = Selection::Building(i);
+                self.fly_to(at, 16.6, true);
+            }
+        }
+    }
+
+    pub fn freshness_of(&self, metric: &str) -> FreshnessStatus {
+        let id = dataset_id(metric);
+        let known = self.freshness_records.iter().find(|r| r.dataset_id == id);
+        known.map_or(FreshnessStatus::Fresh, |r| r.status.clone())
+    }
+
+    /// Everything measured, whether switched on or not.
+    /// Measurements made by an earlier version, which have to be worked out again.
+    pub fn outdated_metrics(&self) -> usize {
+        let made = |id: &str| self.freshness_records.iter().any(|r| r.dataset_id == dataset_id(id));
+        livability_modules::specs().filter(|s| made(s.id) && self.all_metrics.get(s.id).is_none()).count()
+    }
+
+    pub fn metrics_loaded(&self) -> &MetricStore {
+        &self.all_metrics
+    }
+
+    /// The measurement the map is shaded by, if it is not the score.
+    pub fn shaded_metric(&self) -> Option<&MetricColumn> {
+        self.metrics.get(&self.metric_fill.as_ref()?.id)
+    }
+
+    /// What the map's colour says about a place, in a few characters.
+    pub fn shade_text(&self, place: Place) -> String {
+        if let Some(c) = self.shaded_metric() {
+            let own = match place {
+                Place::Suburb(i) => c.at_suburb(i),
+                Place::Building(i) => {
+                    let parent = self.buildings.parent_suburb_indices.get(i).copied().flatten();
+                    c.at_home(i, parent)
+                }
+            };
+            return own.map_or("—".into(), |v| c.spec.show(v));
+        }
+        let score = match place {
+            Place::Suburb(i) => self.suburb_scores.get(i),
+            Place::Building(i) => self.building_scores.get(i),
+        };
+        score.map_or("—".into(), |v| self.score_text(*v))
+    }
+
+    /// Switch modules or features on or off.
+    pub fn set_enabled(&mut self, ids: &[&str], on: bool) {
+        for id in ids {
+            if on {
+                self.features.off.remove(*id);
+            } else {
+                self.features.off.insert((*id).to_owned());
+            }
+        }
+        self.apply_switches();
+    }
+
+    /// Bring metrics and preset profiles in line with what is switched on.
+    fn apply_switches(&mut self) {
+        self.metrics = self.all_metrics.without(&metrics_of(self.features.off.iter().map(String::as_str)));
+        self.metrics_revision += 1;
+        self.flood_zones = flood_outlines(&self.metrics, &self.official_flood);
+        let [active, compare] =
+            [self.active_profile_idx, self.compare_profile_idx].map(|i| self.profiles[i.min(self.profiles.len() - 1)].id.clone());
+        let on: Vec<ScoringProfile> = self.features.presets();
+        let edited: Vec<String> = match &self.user_store {
+            Some(s) => s.list_profiles(&self.manifest.region.id).unwrap_or_default().into_iter().map(|p| p.id).collect(),
+            None => Vec::new(),
+        };
+        // A preset somebody has changed is theirs to keep, saved or not.
+        let presets = FeatureState::all_preset_ids();
+        let changed: Vec<bool> = (0..self.profiles.len()).map(|i| self.profile_is_dirty(i)).collect();
+        let mut changed = changed.into_iter();
+        self.profiles.retain(|p| {
+            let changed = changed.next().unwrap_or(false) || edited.contains(&p.id);
+            changed || !presets.contains(&p.id) || on.iter().any(|q| q.id == p.id)
+        });
+        for p in on {
+            if !self.profiles.iter().any(|q| q.id == p.id) {
+                self.saved_profiles.insert(p.id.clone(), profile_fingerprint(&p));
+                self.profiles.push(p);
+            }
+        }
+        let find = |id: &str| self.profiles.iter().position(|p| p.id == id);
+        let (a, c) = (find(&active).unwrap_or(0), find(&compare).unwrap_or(0));
+        (self.active_profile_idx, self.compare_profile_idx) = (a, c);
+        let fmap = freshness_map(&self.freshness_records);
+        for p in &mut self.profiles {
+            p.apply_dataset_freshness(&fmap, &self.metrics);
+        }
+        self.recompute_routing_and_scores();
+    }
+
+    /// Bring the single-measurement shading up to date. Cheap when nothing changed.
+    pub fn refresh_metric_fill(&mut self) {
+        let wanted = self.overlays.metric.as_deref().filter(|_| !self.overlays.shades_travel_time());
+        let column = wanted.and_then(|id| self.metrics.get(id));
+        let revision = (self.geom_revision, self.metrics_revision);
+        let current = self.metric_fill.as_ref().map(|f| (f.id.as_str(), f.revision));
+        if column.map(|c| (c.spec.id, revision)) == current {
+            return;
+        }
+        let fill = column.map(|c| MetricFill {
+            id: c.spec.id.to_owned(),
+            revision,
+            suburbs: Arc::new(metric_visuals(&self.inputs(), c, false)),
+            buildings: Arc::new(metric_visuals(&self.inputs(), c, true)),
+        });
+        self.metric_fill = fill;
+        // The map uploads colours again whenever this number changes.
+        self.score_revision += 1;
+    }
+
+    /// What the map is coloured by: suburbs, then buildings.
+    pub fn shown_fill(&self) -> (&Arc<Vec<CellScoreVisual>>, &Arc<Vec<CellScoreVisual>>) {
+        match &self.metric_fill {
+            Some(f) => (&f.suburbs, &f.buildings),
+            None => (&self.suburb_scores, &self.building_scores),
+        }
+    }
+
     pub fn recompute_scores(&mut self) {
         let t0 = Instant::now();
         let prof_a = &self.profiles[self.active_profile_idx];
-        let sub_a = evaluate_suburbs(
-            &self.suburbs,
-            prof_a,
-            &self.transit,
-            &self.routing_cache,
-            &self.user_polygons,
-        );
-        let bld_a = evaluate_buildings(
-            &self.buildings,
-            &self.suburbs,
-            prof_a,
-            &self.transit,
-            &self.routing_cache,
-            &self.user_polygons,
-        );
+        let sub_a = evaluate_suburbs(&self.inputs(), prof_a, &self.routing_cache);
+        let bld_a = evaluate_buildings(&self.inputs(), prof_a, &self.routing_cache);
 
         let (sub_final, bld_final) = if self.compare_mode == ProfileCompareMode::Single {
             (sub_a, bld_a)
@@ -566,29 +759,28 @@ impl AppState {
                 self.compare_routes = Some((anchors, AnchorRoutingCache::compute(prof_b, &self.transit)));
             }
             let rcache_b = &self.compare_routes.as_ref().expect("filled above").1;
-            let sub_b = evaluate_suburbs(
-                &self.suburbs,
-                prof_b,
-                &self.transit,
-                rcache_b,
-                &self.user_polygons,
-            );
-            let bld_b = evaluate_buildings(
-                &self.buildings,
-                &self.suburbs,
-                prof_b,
-                &self.transit,
-                rcache_b,
-                &self.user_polygons,
-            );
+            let sub_b = evaluate_suburbs(&self.inputs(), prof_b, rcache_b);
+            let bld_b = evaluate_buildings(&self.inputs(), prof_b, rcache_b);
             (
                 combine_compare_scores(&sub_a, &sub_b, self.compare_mode),
                 combine_compare_scores(&bld_a, &bld_b, self.compare_mode),
             )
         };
 
+        // Tables and reports go by the profile itself, whatever Solo or a comparison shows on the map.
+        let plain = self.active_profile().solo_factor.is_none() && self.compare_mode == ProfileCompareMode::Single;
+        let own = (!plain).then(|| {
+            let mut profile = self.active_profile().clone();
+            profile.solo_factor = None;
+            let (inputs, routes) = (self.inputs(), &self.routing_cache);
+            (evaluate_suburbs(&inputs, &profile, routes), evaluate_buildings(&inputs, &profile, routes))
+        });
         self.suburb_scores = Arc::new(sub_final);
         self.building_scores = Arc::new(bld_final);
+        (self.own_suburb_scores, self.own_building_scores) = match own {
+            Some((s, b)) => (Arc::new(s), Arc::new(b)),
+            None => (Arc::clone(&self.suburb_scores), Arc::clone(&self.building_scores)),
+        };
         self.score_revision += 1;
         self.last_score_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
@@ -773,7 +965,7 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
         let (paths, manifest, ctx) = (self.paths.clone(), self.manifest.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let result = sync_melbourne_region(&paths, online)
+            let result = sync_region(&paths, online)
                 .map(|report| {
                     let db_path = paths.region_db(&manifest.region.id);
                     (report, load_or_bootstrap_region(&paths, &manifest, &db_path))
@@ -825,6 +1017,8 @@ impl AppState {
         self.freshness_records = data.freshness;
         self.custom_layers = data.custom_layers;
         self.supermarkets = data.supermarkets;
+        self.all_metrics = data.metrics;
+        self.official_flood = data.official_flood;
         self.travel_grid = None;
         self.travel_map = None;
         self.selection = match selected {
@@ -836,14 +1030,10 @@ impl AppState {
         self.hover_building_idx = None;
         self.hover_suburb_idx = None;
 
-        let fmap = freshness_map(&self.freshness_records);
-        for p in &mut self.profiles {
-            p.apply_dataset_freshness(&fmap);
-        }
         reconcile_building_pins(&mut self.pinned_compare, &self.buildings, self.user_store.as_ref());
         self.overlays = OverlayStack::restore(self.overlays.clone(), &layer_names(&self.custom_layers));
         self.geom_revision += 1;
-        self.recompute_routing_and_scores();
+        self.apply_switches();
     }
 
     pub fn toggle_offline(&mut self) {
@@ -1010,7 +1200,7 @@ impl AppState {
     }
 
     pub fn is_builtin_profile(id: &str) -> bool {
-        ScoringProfile::builtin_presets().iter().any(|p| p.id == id)
+        ScoringProfile::builtin_presets().iter().any(|p| p.id == id) || FeatureState::all_preset_ids().iter().any(|p| p == id)
     }
 
     pub fn save_profile_as(&mut self, name: &str) {
@@ -1025,7 +1215,7 @@ impl AppState {
             .and_then(|json| serde_json::from_str::<ScoringProfile>(json).ok())
         {
             *source = saved;
-            source.apply_dataset_freshness(&freshness_map(&self.freshness_records));
+            source.apply_dataset_freshness(&freshness_map(&self.freshness_records), &self.metrics);
         }
         self.profiles.push(copy);
         self.active_profile_idx = self.profiles.len() - 1;
@@ -1073,6 +1263,8 @@ impl AppState {
             profile_id: self.active_profile().id.clone(),
             compare_profile_id: self.profiles[self.compare_profile_idx].id.clone(),
             compare_mode: self.compare_mode,
+            off: self.features.off.clone(),
+            extra_layers: self.features.layers_on.clone(),
         }
     }
 
@@ -1095,21 +1287,24 @@ impl AppState {
     /// Every dataset covers the whole region, so this is one value per scale, not per polygon.
     pub fn audit_severity(&self, scale: ResolvedScale) -> (u8, String) {
         let prof = self.active_profile();
-        let mut ids: Vec<&str> = prof
+        let mut ids: Vec<String> = prof
             .factors
             .iter()
             .filter(|f| f.enabled)
-            .map(|f| f.dataset_id.as_str())
+            .map(|f| match self.metrics.for_factor(f.metric) {
+                Some(c) => dataset_id(c.spec.id),
+                None => f.dataset_id.clone(),
+            })
             .collect();
         if prof.anchors.iter().any(|a| a.enabled && a.mode == TravelMode::Transit) {
-            ids.push("ptv_gtfs");
+            ids.push("ptv_gtfs".into());
         }
         if scale == ResolvedScale::Building {
-            ids.push("osm_melbourne");
+            ids.push("osm_melbourne".into());
         }
         self.freshness_records
             .iter()
-            .filter(|r| ids.contains(&r.dataset_id.as_str()))
+            .filter(|r| ids.contains(&r.dataset_id))
             .max_by_key(|r| r.status.severity())
             .map_or((0, "no tracked dataset".into()), |r| {
                 (r.status.severity(), format!("{} {}", r.dataset_id, r.status.short_tag()))
@@ -1130,7 +1325,7 @@ fn load_or_bootstrap_region(
     db_path: &std::path::Path,
 ) -> RegionData {
     if !db_path.exists() {
-        let _ = sync_melbourne_region(paths, false);
+        let _ = sync_region(paths, false);
     }
     if let Ok(conn) = init_region_db(db_path) {
         let transit = TransitNetwork::load_or_default(&conn);
@@ -1144,6 +1339,8 @@ fn load_or_bootstrap_region(
             .unwrap_or_else(|| generate_melbourne_baseline_buildings(&subs, &transit));
         blds.link_streets(transit.streets());
         let fresh = load_region_freshness(&conn, manifest).unwrap_or_default();
+        let metrics = load_metrics(&conn, &blds, subs.len());
+        let official_flood = load_shapes(&conn, "flood_zone").unwrap_or_default();
         return RegionData {
             transit,
             suburbs: subs,
@@ -1151,6 +1348,8 @@ fn load_or_bootstrap_region(
             freshness: fresh,
             custom_layers: load_custom_layers(&conn).unwrap_or_default(),
             supermarkets: load_supermarkets(&conn).unwrap_or_default(),
+            metrics,
+            official_flood,
         };
     }
     let subs = build_melbourne_suburbs();
@@ -1163,6 +1362,17 @@ fn load_or_bootstrap_region(
         freshness: Vec::new(),
         custom_layers: Vec::new(),
         supermarkets: Vec::new(),
+        metrics: MetricStore::default(),
+        official_flood: Vec::new(),
+    }
+}
+
+/// What the flood layer shows: the same areas the dealbreaker goes by.
+fn flood_outlines(metrics: &MetricStore, official: &[Outline]) -> Vec<Outline> {
+    if metrics.flood().is_some() && !official.is_empty() {
+        official.to_vec()
+    } else {
+        melbourne_flood_zones().into_iter().map(|z| vec![z.polygon]).collect()
     }
 }
 

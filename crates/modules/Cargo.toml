@@ -1,0 +1,18 @@
+[package]
+name = "livability-modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+calamine.workspace = true
+chrono.workspace = true
+csv.workspace = true
+livability-engine.workspace = true
+livability-ingest.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tiff.workspace = true
+zip.workspace = true

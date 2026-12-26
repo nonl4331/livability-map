@@ -7,8 +7,8 @@ use crate::theme::{SwissPalette, fit_label, section_header, swiss_toggle_button}
 use crate::ui::inspector::{draw_score_chip, lookup_pinned_score};
 use eframe::egui::{self, Align2, CornerRadius, Frame, Margin, Stroke};
 use livability_engine::freshness::{FreshnessStatus, StaleMitigationPolicy};
-use livability_engine::scoring::suburb_minutes;
-use livability_engine::user_store::{CompareItemKind, export_profile_json, import_profile_json};
+use livability_engine::scoring::{Place, suburb_minutes};
+use livability_engine::user_store::{CompareItemKind, PinnedCompareItem, export_profile_json, import_profile_json};
 
 /// Render all floating modal windows (Data Manager, Compare Matrix, Profile JSON, Pin Editor).
 pub fn draw_modals(ctx: &egui::Context, state: &mut AppState, p: &SwissPalette) {
@@ -17,10 +17,11 @@ pub fn draw_modals(ctx: &egui::Context, state: &mut AppState, p: &SwissPalette) 
     draw_profile_json_modal(ctx, state, p);
     draw_pin_editor_modal(ctx, state, p);
     draw_zone_window(ctx, state, p);
+    super::feature_manager::draw_windows(ctx, state, p);
 }
 
 /// Shared window chrome: centred, fixed (no collapse arrow), never wider than the app.
-fn modal<'a>(title: &str, ctx: &egui::Context) -> egui::Window<'a> {
+pub fn modal<'a>(title: &str, ctx: &egui::Context) -> egui::Window<'a> {
     egui::Window::new(egui::RichText::new(title).size(11.5))
         .id(egui::Id::new(title))
         .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -68,7 +69,7 @@ fn draw_data_manager_modal(ctx: &egui::Context, state: &mut AppState, p: &SwissP
                     let online = !state.is_offline();
                     if ui
                         .add_enabled(online, egui::Button::new("Sync Online"))
-                        .on_hover_text("Download OpenStreetMap and Microsoft building files (about 250 MB the first time)")
+                        .on_hover_text("Download buildings, addresses, timetable and the stored map (some 800 MB the first time)")
                         .on_disabled_hover_text("Offline mode is on")
                         .clicked()
                     {
@@ -86,7 +87,9 @@ fn draw_data_manager_modal(ctx: &egui::Context, state: &mut AppState, p: &SwissP
 
             section_header(ui, p, "MELBOURNE REGION PACK DATASETS", Some("melbourne.db"));
 
-            egui::Grid::new("freshness_grid")
+            // Leaves room for the sections around it, so the window always fits the screen.
+            let room = (ctx.screen_rect().height() - 330.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt("freshness_scroll").max_height(room).show(ui, |ui| egui::Grid::new("freshness_grid")
                 .num_columns(5)
                 .striped(true)
                 .spacing([12.0, 4.0])
@@ -120,7 +123,7 @@ fn draw_data_manager_modal(ctx: &egui::Context, state: &mut AppState, p: &SwissP
                         ui.label(egui::RichText::new(rec.status.label()).size(10.0).color(p.ink_muted));
                         ui.end_row();
                     }
-                });
+                }));
 
             if !state.sync_notes.is_empty() {
                 section_header(ui, p, "LAST SYNC", None);
@@ -132,17 +135,15 @@ fn draw_data_manager_modal(ctx: &egui::Context, state: &mut AppState, p: &SwissP
             }
 
             section_header(ui, p, "LOCAL STORAGE", None);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Region  {}\nUser    {}\nCache   {}",
-                    state.paths.region_db("melbourne").display(),
-                    state.paths.user_db.display(),
-                    state.paths.cache_index_db.display()
-                ))
-                .size(9.5)
-                .monospace()
-                .color(p.ink_muted),
-            );
+            for (what, path) in [
+                ("Region", state.paths.region_db("melbourne")),
+                ("Map", state.paths.region_offline_map("melbourne")),
+                ("User", state.paths.user_db.clone()),
+                ("Cache", state.paths.cache_dir.clone()),
+            ] {
+                let line = format!("{what:<7} {}", path.display());
+                fit_label(ui, egui::RichText::new(&line).size(9.5).monospace().color(p.ink_muted)).on_hover_text(line);
+            }
         });
     state.show_data_manager = open;
 }
@@ -170,65 +171,71 @@ fn draw_compare_matrix_modal(ctx: &egui::Context, state: &mut AppState, p: &Swis
         let mono = |t: String| egui::RichText::new(t).monospace();
         let dash = || "—".to_owned();
 
-        egui::ScrollArea::both().max_height(360.0).show(ui, |ui| {
-            egui::Grid::new("compare_matrix_grid")
-                .num_columns(9)
-                .striped(true)
-                .spacing([14.0, 5.0])
-                .show(ui, |ui| {
-                    let score_hdr = if state.is_diff() { "A − B" } else { "SCORE" };
-                    for hdr in ["LOCATION", "SCALE", score_hdr, &commute_hdr, "SHOPS", "2BR RENT", "NOISE", "CRIME /100K", "CANOPY"] {
-                        ui.label(egui::RichText::new(hdr).size(9.5).color(p.ink_muted));
+        let inputs = state.inputs();
+        let factors: Vec<_> = state
+            .active_profile()
+            .factors
+            .iter()
+            .filter(|f| f.enabled && f.weight > 0.0 && inputs.has_data(f))
+            .collect();
+        let find = |item: &PinnedCompareItem| match item.kind {
+            CompareItemKind::Suburb => state.suburbs.find_by_id(&item.ref_id).map(Place::Suburb),
+            CompareItemKind::Building => {
+                item.ref_id.parse().ok().and_then(|id| state.buildings.find_by_id(id)).map(Place::Building)
+            }
+        };
+
+        // One column per place, so that any number of factors stays readable.
+        egui::ScrollArea::both().max_height(ctx.screen_rect().height() - 200.0).show(ui, |ui| {
+            egui::Grid::new("compare_matrix_grid").striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                let head = |ui: &mut egui::Ui, t: &str| ui.label(egui::RichText::new(t).size(9.5).color(p.ink_muted));
+                head(ui, "");
+                for item in &state.pinned_compare {
+                    ui.scope(|ui| {
+                        ui.set_max_width(150.0);
+                        fit_label(ui, egui::RichText::new(&item.label).strong()).on_hover_text(&item.label);
+                    });
+                }
+                ui.end_row();
+                head(ui, if state.is_diff() { "A − B" } else { "SCORE" });
+                for item in &state.pinned_compare {
+                    ui.horizontal(|ui| draw_score_chip(ui, state, lookup_pinned_score(state, item), p));
+                }
+                ui.end_row();
+                if let Some((a, r)) = anchor {
+                    head(ui, &commute_hdr);
+                    for item in &state.pinned_compare {
+                        let minutes = match find(item) {
+                            Some(Place::Suburb(i)) => suburb_minutes(&state.suburbs.suburbs[i], a.mode, r, &state.transit),
+                            _ => state.transit.minutes_for_mode(r, a.mode, item.coord),
+                        };
+                        ui.label(mono(if minutes.is_finite() { format!("{minutes:.0} min") } else { dash() }));
                     }
                     ui.end_row();
-
-                    for item in &state.pinned_compare {
-                        // Suburb metrics apply to a building through its parent suburb.
-                        let (scale, suburb, noise, shops) = match item.kind {
-                            CompareItemKind::Suburb => {
-                                let s = state.suburbs.find_by_id(&item.ref_id).map(|i| &state.suburbs.suburbs[i]);
-                                ("Suburb", s, s.map(|s| s.avg_noise_db), s.and_then(|s| s.supermarket_walk_m))
-                            }
-                            CompareItemKind::Building => {
-                                let idx = item
-                                    .ref_id
-                                    .parse::<u64>()
-                                    .ok()
-                                    .and_then(|id| state.buildings.find_by_id(id));
-                                let s = idx
-                                    .and_then(|i| state.buildings.parent_suburb_indices[i])
-                                    .and_then(|si| state.suburbs.suburbs.get(si));
-                                let b = idx.map(|i| &state.buildings.buildings[i]);
-                                ("Building", s, b.map(|b| b.arterial_noise_db), b.and_then(|b| b.supermarket_walk_m))
-                            }
-                        };
-                        ui.scope(|ui| {
-                            ui.set_max_width(210.0);
-                            fit_label(ui, egui::RichText::new(&item.label).strong());
-                        });
-                        ui.label(mono(scale.to_owned()).size(9.5));
-                        ui.horizontal(|ui| draw_score_chip(ui, state, lookup_pinned_score(state, item), p));
-                        ui.label(mono(anchor.map_or_else(dash, |(a, r)| {
-                            let minutes = match suburb {
-                                Some(s) if item.kind == CompareItemKind::Suburb => {
-                                    suburb_minutes(s, a.mode, r, &state.transit)
-                                }
-                                _ => state.transit.minutes_for_mode(r, a.mode, item.coord),
-                            };
-                            format!("{minutes:.0} min")
-                        })));
-                        ui.label(mono(shops.map_or_else(dash, |m| format!("{m:.0} m"))));
-                        let suburb = suburb.filter(|s| s.has_figures());
-                        ui.label(mono(suburb.map_or_else(dash, |s| format!("${:.0}/wk", s.median_rent_2br))));
-                        ui.label(mono(noise.map_or_else(dash, |n| format!("{n:.0} dB"))));
-                        ui.label(mono(suburb.map_or_else(dash, |s| format!("{:.0}", s.crime_per_100k))));
-                        ui.label(mono(suburb.map_or_else(dash, |s| format!("{:.0}%", s.canopy_pct))));
-                        ui.end_row();
+                }
+                for f in factors {
+                    let name = inputs.metrics.for_factor(f.metric).map_or(f.name.as_str(), |c| c.spec.name);
+                    head(ui, name);
+                    let cells: Vec<Option<(f32, f32)>> = state
+                        .pinned_compare
+                        .iter()
+                        .map(|item| {
+                            let place = find(item)?;
+                            Some((inputs.factor_value(f, place)?, inputs.factor_mark(f, place)?))
+                        })
+                        .collect();
+                    let best = cells.iter().flatten().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+                    let differ = cells.iter().flatten().any(|c| c.1 < best - 0.01);
+                    for c in cells {
+                        let text = mono(c.map_or_else(dash, |c| inputs.factor_text(f, c.0)));
+                        ui.label(if differ && c.is_some_and(|c| c.1 >= best - 0.01) { text.strong().underline() } else { text });
                     }
-                });
+                    ui.end_row();
+                }
+            });
         });
         ui.label(
-            egui::RichText::new("Red scores fail a dealbreaker. SHOPS is the walk to a big supermarket. Rent, crime and canopy are built-in suburb estimates; — means none for that area.")
+            egui::RichText::new("Factors of the active profile. Underlined: best of these places. Red scores fail a dealbreaker. — means no figure there.")
                 .size(9.5)
                 .color(p.ink_muted),
         );
@@ -278,7 +285,7 @@ fn draw_profile_json_modal(ctx: &egui::Context, state: &mut AppState, _p: &Swiss
                     match import_profile_json(&state.profile_json_buffer) {
                         Ok(mut imported) => {
                             imported.id = format!("imported_{}", chrono::Utc::now().timestamp_millis());
-                            imported.apply_dataset_freshness(&freshness_map(&state.freshness_records));
+                            imported.apply_dataset_freshness(&freshness_map(&state.freshness_records), &state.metrics);
                             state.profiles.push(imported);
                             state.active_profile_idx = state.profiles.len() - 1;
                             state.save_active_profile();

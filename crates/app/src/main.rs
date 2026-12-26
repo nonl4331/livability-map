@@ -1,7 +1,10 @@
+mod features;
 mod render;
 mod state;
 mod theme;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 
 use crate::render::{MapGpuResources, MapPaintCallback, TileCacheKey};
 use crate::state::{AppState, MapTool, Selection};
@@ -51,10 +54,13 @@ impl LivabilityApp {
                 .insert(gpu_res);
         }
 
-        let theme = state.theme;
+        Self::from_state(state)
+    }
+
+    fn from_state(state: AppState) -> Self {
         Self {
+            applied_theme: Some(state.theme),
             state,
-            applied_theme: Some(theme),
             status_shown: (None, Instant::now()),
             last_session_save: Instant::now(),
         }
@@ -170,8 +176,8 @@ impl LivabilityApp {
             suburbs: Some(Arc::clone(&state.suburbs)),
             buildings: Some(Arc::clone(&state.buildings)),
             geom_revision: state.geom_revision,
-            suburb_scores: Arc::clone(&state.suburb_scores),
-            building_scores: Arc::clone(&state.building_scores),
+            suburb_scores: Arc::clone(state.shown_fill().0),
+            building_scores: Arc::clone(state.shown_fill().1),
             score_revision: state.score_revision,
             active_scale,
             overlay_opacity: state.overlays.opacity_of(&fill_kind),
@@ -179,7 +185,7 @@ impl LivabilityApp {
             palette: state.overlays.palette,
             freshness_overlay: freshness_mode,
             worst_severity_norm: f32::from(state.audit_severity(active_scale).0) / 3.0,
-            diff_mode: state.is_diff(),
+            diff_mode: state.is_diff() && state.metric_fill.is_none(),
             selected_elem_idx,
         };
 
@@ -317,6 +323,10 @@ impl LivabilityApp {
                 state.show_profile_json_modal = false;
             } else if state.show_compare_modal {
                 state.show_compare_modal = false;
+            } else if state.features.show_manager {
+                state.features.show_manager = false;
+            } else if state.features.open.is_some() {
+                state.features.open = None;
             } else if state.show_data_manager {
                 state.show_data_manager = false;
             } else if !state.search_query.is_empty() {
@@ -374,7 +384,8 @@ fn pane_banner(
     if let Some(f) = prof.solo_factor.and_then(|i| prof.factors.get(i))
         && state.overlays.is_visible(&OverlayKind::LivabilityFill)
     {
-        return Some(format!("Solo: {} only · click S again to exit", f.name));
+        let name = state.metrics.for_factor(f.metric).map_or(f.name.as_str(), |c| c.spec.name);
+        return Some(format!("Solo: {name} only · click S again to exit"));
     }
     let vis = camera.visible_bbox(vp_size);
     let empty = scale == ResolvedScale::Building
@@ -422,8 +433,27 @@ impl eframe::App for LivabilityApp {
             .unwrap_or_default();
         let cached_gpu_tiles = have.len();
         have.extend(ready_tiles.iter().map(|(k, _)| *k));
+        self.draw(ctx, dt, ready_tiles, &have, cached_gpu_tiles);
+        // Persist the session shortly after changes settle, not on every frame of a drag.
+        if now - self.last_session_save >= Duration::from_secs(2) {
+            self.state.save_session_if_changed();
+            self.last_session_save = now;
+        }
+    }
+}
 
+impl LivabilityApp {
+    /// Everything on screen. Needs no graphics card, so tests can run it too.
+    fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        dt: f64,
+        ready_tiles: Vec<(TileCacheKey, DecodedTile)>,
+        have: &std::collections::HashSet<TileCacheKey>,
+        cached_gpu_tiles: usize,
+    ) {
         self.state.refresh_travel_map();
+        self.state.refresh_metric_fill();
         let p = SwissPalette::for_theme(self.state.theme);
 
         // 1. 32px Compact Top Toolbar
@@ -462,17 +492,11 @@ impl eframe::App for LivabilityApp {
                 } else {
                     self.render_map_pane(ui, avail, 0, None, ready_tiles, &p, dt)
                 };
-                self.state.tile_loader.set_wanted(&wanted, &have);
+                self.state.tile_loader.set_wanted(&wanted, have);
             });
 
         // 6. Floating Modals
         draw_modals(ctx, &mut self.state, &p);
-
-        // Persist the session shortly after changes settle, not on every frame of a drag.
-        if now - self.last_session_save >= Duration::from_secs(2) {
-            self.state.save_session_if_changed();
-            self.last_session_save = now;
-        }
     }
 }
 

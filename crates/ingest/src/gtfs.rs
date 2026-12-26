@@ -223,7 +223,17 @@ struct ModeData {
 
 fn read_mode(feed: &mut Feed, index: &Index, mode: TransitMode) -> Result<ModeData> {
     // --- Stops: platforms are folded into their station.
-    let raw = rows(feed, "stops.txt", ["stop_id", "stop_name", "stop_lat", "stop_lon", "parent_station"])?;
+    let columns = ["stop_id", "stop_name", "stop_lat", "stop_lon", "parent_station"];
+    let raw = rows(feed, "stops.txt", columns)?;
+    // Optional in the format, so a feed without it is still read.
+    let boarding: HashMap<String, String> = rows(feed, "stops.txt", ["stop_id", "wheelchair_boarding"])
+        .map(|r| r.into_iter().map(|[id, v]| (id, v)).collect())
+        .unwrap_or_default();
+    let step_free = |id: &str| match boarding.get(id).map(|v| v.trim()) {
+        Some("1") => Some(true),
+        Some("2") => Some(false),
+        _ => None,
+    };
     let mut stops: Vec<TransitStop> = Vec::new();
     let mut by_id: HashMap<&str, u32> = HashMap::new();
     for [id, name, lat, lon, parent] in &raw {
@@ -237,6 +247,7 @@ fn read_mode(feed: &mut Feed, index: &Index, mode: TransitMode) -> Result<ModeDa
                 mode,
                 lines: Vec::new(),
                 coord,
+                step_free: step_free(id),
             });
         }
     }
@@ -244,6 +255,14 @@ fn read_mode(feed: &mut Feed, index: &Index, mode: TransitMode) -> Result<ModeDa
         .iter()
         .filter_map(|[id, _, _, _, parent]| by_id.get(parent.as_str()).map(|&s| (id.as_str(), s)))
         .collect();
+    for &(id, s) in &folded {
+        // A station counts if any of its platforms does.
+        let known = &mut stops[s as usize].step_free;
+        *known = match (*known, step_free(id)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (a, b) => a.or(b),
+        };
+    }
     by_id.extend(folded);
 
     // --- Trips running on each line's typical day, and when they call at those stops.
@@ -358,6 +377,7 @@ fn read_mode(feed: &mut Feed, index: &Index, mode: TransitMode) -> Result<ModeDa
             description: if mode == TransitMode::Train { String::new() } else { description.to_string() },
             peak_gap_min: typical_gap(&members, &trips, &calls, 7 * 600, 9 * 600),
             day_gap_min: typical_gap(&members, &trips, &calls, 10 * 600, 15 * 600),
+            night_gap_min: typical_gap(&members, &trips, &calls, 21 * 600, 24 * 600),
             shapes: Vec::new(),
         });
 

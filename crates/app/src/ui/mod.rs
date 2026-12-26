@@ -1,3 +1,4 @@
+pub mod feature_manager;
 pub mod inspector;
 pub mod lines;
 pub mod map_overlays;

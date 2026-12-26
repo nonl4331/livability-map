@@ -5,7 +5,7 @@
 //! from a set of starting points and prices every corner of the city at once; a building then only
 //! has to look at the two ends of the street segment in front of it.
 
-use crate::geo::LatLon;
+use crate::geo::{BoundingBox, LatLon};
 use crate::storage::{load_compressed_blob, save_compressed_blob};
 use crate::timetable::WALK_M_PER_MIN;
 use anyhow::{Context, Result, ensure};
@@ -70,7 +70,10 @@ pub struct StreetEdge {
     pub metres: f32,
     pub kind: u8,
     pub flags: u8,
-    pub _pad: [u8; 2],
+    /// How stressful it is to ride: 1 anyone would, 2 most adults, 3 confident riders, 4 few.
+    /// Zero in networks saved before this was recorded.
+    pub stress: u8,
+    pub _pad: u8,
 }
 
 /// A street leaving a node; flags read from that node outward.
@@ -80,6 +83,7 @@ struct Arc {
     metres: f32,
     kind: u8,
     flags: u8,
+    stress: u8,
 }
 
 /// How a point joins the network: metres on foot to both ends of the nearest walkable segment.
@@ -92,6 +96,11 @@ pub struct Link {
 }
 
 impl Link {
+    /// Both ends of the segment with the metres to them; empty for [`Self::NONE`].
+    pub fn ends(self) -> impl Iterator<Item = (u32, f32)> {
+        [(self.a, self.a_m), (self.b, self.b_m)].into_iter().filter(|(n, _)| *n != u32::MAX)
+    }
+
     /// For points with no street in reach.
     pub const NONE: Self = Self { a: u32::MAX, b: u32::MAX, a_m: f32::INFINITY, b_m: f32::INFINITY };
 }
@@ -255,14 +264,14 @@ impl StreetGraph {
             first[i] += first[i - 1];
         }
         let mut next = first.clone();
-        let mut arcs = vec![Arc { to: 0, metres: 0.0, kind: 0, flags: 0 }; edges.len() * 2];
+        let mut arcs = vec![Arc { to: 0, metres: 0.0, kind: 0, flags: 0, stress: 0 }; edges.len() * 2];
         for e in &edges {
             let turned = e.flags & WALK
                 | (e.flags & (RIDE_OUT | DRIVE_OUT)) << 1
                 | (e.flags & (RIDE_BACK | DRIVE_BACK)) >> 1;
             for (from, to, flags) in [(e.a, e.b, e.flags), (e.b, e.a, turned)] {
                 let slot = &mut next[from as usize];
-                arcs[*slot as usize] = Arc { to, metres: e.metres, kind: e.kind, flags };
+                arcs[*slot as usize] = Arc { to, metres: e.metres, kind: e.kind, flags, stress: e.stress };
                 *slot += 1;
             }
         }
@@ -437,6 +446,33 @@ impl StreetGraph {
         self.spread(Self::door(self.link(to), WALK_M_PER_MIN, UNLOCK_MIN, label), MAX_MINUTES, ride_cost)
     }
 
+    /// Minutes by bike to the nearest of `seeds`, keeping to streets no more stressful than `most`.
+    /// Along anything worse the bike is pushed on the footpath.
+    pub fn calm_ride_field(&self, seeds: impl IntoIterator<Item = Seed>, most: u8, max_minutes: f32) -> Field {
+        self.spread(seeds, max_minutes, |a| if a.stress <= most { ride_cost(a) } else { walk_cost(a) })
+    }
+
+    pub fn edges(&self) -> &[StreetEdge] {
+        &self.edges
+    }
+
+    /// Walkable streets in or near an area.
+    pub fn edges_within(&self, area: BoundingBox) -> impl Iterator<Item = &StreetEdge> {
+        let corner = |lat, lon| cell_of(to_xy(LatLon::new(lat, lon)));
+        let ([x0, y0], [x1, y1]) = (corner(area.min_lat, area.min_lon), corner(area.max_lat, area.max_lon));
+        let mut found: Vec<u32> = (y0..=y1)
+            .flat_map(|y| (x0..=x1).flat_map(move |x| self.grid.in_cell(x, y).iter().copied()))
+            .collect();
+        // Long streets are listed in every square they touch.
+        found.sort_unstable();
+        found.dedup();
+        found.into_iter().map(|i| &self.edges[i as usize])
+    }
+
+    pub fn coord(&self, node: u32) -> LatLon {
+        self.coords[node as usize]
+    }
+
     /// Drive close, then walk the rest; short trips come out as a walk (`walk_label`).
     pub fn drive_to(&self, to: LatLon, label: u32, walk_label: u32) -> Field {
         let on_foot = |f: &Field, extra: f32, label: u32| {
@@ -547,7 +583,7 @@ pub(crate) mod tests {
     }
 
     fn street(a: u32, b: u32, metres: f32, flags: u8) -> StreetEdge {
-        StreetEdge { a, b, metres, kind: StreetKind::Local as u8, flags, _pad: [0; 2] }
+        StreetEdge { a, b, metres, kind: StreetKind::Local as u8, flags, stress: 1, _pad: 0 }
     }
 
     /// Two parallel streets 100 m apart, either side of a creek, joined only by a bridge 1 km east.

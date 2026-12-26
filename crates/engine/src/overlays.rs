@@ -185,6 +185,9 @@ pub struct OverlayStack {
     pub show_suburb_labels: bool,
     #[serde(default)]
     pub travel: TravelView,
+    /// Shade by this one measurement instead of the whole score.
+    #[serde(default)]
+    pub metric: Option<String>,
     pub layers: Vec<OverlayLayer>,
 }
 
@@ -198,6 +201,7 @@ impl Default for OverlayStack {
             show_polygon_outlines: true,
             show_suburb_labels: true,
             travel: TravelView::default(),
+            metric: None,
             // Listed top to bottom, exactly as drawn: fills sit under the line work.
             layers: vec![
                 OverlayLayer {
@@ -265,7 +269,7 @@ impl Default for OverlayStack {
                 },
                 OverlayLayer {
                     id: "flood_overlay".into(),
-                    name: "Flood Overlay (LSIO)".into(),
+                    name: "Flood Overlays".into(),
                     subtitle: "Diagonal hatch".into(),
                     kind: OverlayKind::FloodOverlay,
                     visible: false,
@@ -308,6 +312,16 @@ impl OverlayStack {
     /// Is the map shaded by travel time rather than livability?
     pub fn shades_travel_time(&self) -> bool {
         self.travel.shade && self.is_visible(&OverlayKind::TransitIsochrone)
+    }
+
+    /// Shade by one measurement, or go back to the score if it already is.
+    pub fn toggle_metric(&mut self, id: &str) {
+        if self.metric.as_deref() == Some(id) {
+            self.metric = None;
+        } else {
+            self.set_shade_travel_time(false);
+            self.metric = Some(id.to_owned());
+        }
     }
 
     /// Choose between the two; picking travel time also switches its layer on.

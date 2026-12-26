@@ -7,6 +7,7 @@ pub mod geo;
 pub mod isochrone;
 mod map_drawing;
 mod map_style;
+pub mod metrics;
 pub mod map_details;
 pub mod offline_map;
 pub mod overlays;

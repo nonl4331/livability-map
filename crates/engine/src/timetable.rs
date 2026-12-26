@@ -40,6 +40,9 @@ pub struct TransitLine {
     /// Typical gap between services in one direction, 7-9 am and 10 am-3 pm on a weekday.
     pub peak_gap_min: Option<f32>,
     pub day_gap_min: Option<f32>,
+    /// The same between 9 pm and midnight.
+    #[serde(default)]
+    pub night_gap_min: Option<f32>,
     /// Path on the ground, one entry per branch or variant.
     pub shapes: Vec<Vec<LatLon>>,
 }
@@ -483,7 +486,7 @@ mod tests {
     use super::*;
 
     fn stop(name: &str, mode: TransitMode, lat: f64, lon: f64) -> TransitStop {
-        TransitStop { id: name.into(), name: name.into(), mode, lines: Vec::new(), coord: LatLon::new(lat, lon) }
+        TransitStop { id: name.into(), name: name.into(), mode, lines: Vec::new(), coord: LatLon::new(lat, lon), step_free: None }
     }
 
     fn at(h: u16, m: u16) -> (u16, u16) {

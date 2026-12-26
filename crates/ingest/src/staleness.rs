@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Deterministic post-ingest sanity gate (Section 7.4 of DESIGN_SPEC.md).
+/// Deterministic post-ingest sanity gate.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SanityGateConfig {
     pub min_row_ratio_vs_prev: f64,
@@ -163,6 +163,12 @@ pub fn load_region_freshness(
         let policy = policy_map
             .get(dataset_id.as_str())
             .copied()
+            // Optional measurements come from yearly publications.
+            .or(dataset_id.starts_with("module_").then_some(FreshnessPolicy {
+                fresh_days: 200,
+                aging_days: 300,
+                stale_days: 400,
+            }))
             .unwrap_or(FreshnessPolicy {
                 fresh_days: 30,
                 aging_days: 45,

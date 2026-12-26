@@ -1,12 +1,11 @@
+use crate::features::Feature;
 use crate::state::{AppState, Selection};
-use livability_ingest::staleness::freshness_map;
-
 use crate::theme::{SwissPalette, fit_label, ink_on, section_header};
 use crate::ui::lines::draw_lines_nearby;
 use chrono::Utc;
 use eframe::egui::{self, CornerRadius, Frame, Margin, Stroke};
 use livability_engine::scoring::{
-    CellScoreVisual, InspectorRow, ProfileCompareMode, explain_building, explain_suburb, figures_parent,
+    CellScoreVisual, FactorMetric, InspectorRow, Place, ProfileCompareMode, figures_parent,
 };
 use livability_engine::user_store::{CompareItemKind, UserPin};
 
@@ -47,17 +46,9 @@ pub fn draw_inspector_panel(ctx: &egui::Context, state: &mut AppState, p: &Swiss
                         Selection::Suburb(idx) => {
                             if let (Some(sub), Some(&vis)) = (
                                 state.suburbs.suburbs.get(idx).cloned(),
-                                state.suburb_scores.get(idx),
+                                state.own_suburb_scores.get(idx),
                             ) {
-                                let mut breakdown = explain_suburb(
-                                    &sub,
-                                    vis,
-                                    state.active_profile(),
-                                    &state.transit,
-                                    &state.routing_cache,
-                                    &state.user_polygons,
-                                );
-                                breakdown.apply_dataset_freshness(&freshness_map(&state.freshness_records));
+                                let Some(breakdown) = state.explain(Place::Suburb(idx)) else { return };
 
                                 section_header(ui, p, "SUBURB INSPECTOR", Some(&sub.postcode));
                                 draw_title_row(ui, state, vis, p, |ui| {
@@ -107,44 +98,30 @@ pub fn draw_inspector_panel(ctx: &egui::Context, state: &mut AppState, p: &Swiss
                                     }
                                 });
 
-                                let lines = state.transit.lines_within(&sub.polygon, sub.centroid);
-                                draw_lines_nearby(ui, state, p, &lines, false);
+                                draw_features(ui, state, p, Place::Suburb(idx), |f| f.summary);
 
                                 section_header(ui, p, "SUBURB FIGURES", Some("Score /100"));
-                                let note = match &sub.figures_from {
-                                    None => format!(
-                                        "No rent, crime, canopy, school or flood figures for {}. The score leaves them \
-                                         out, so compare it with inner suburbs carefully.",
-                                        sub.name
-                                    ),
-                                    Some(from) if *from != sub.name => format!(
-                                        "Grey rows are built-in approximate figures, here the ones for neighbouring {from}."
-                                    ),
-                                    Some(_) => "Rows marked \"built-in estimate\" are approximate, not downloaded data.".into(),
-                                };
-                                draw_note(ui, p, &note);
+                                if uses_estimates(state) {
+                                    draw_note(ui, p, &estimate_note(&sub.name, sub.figures_from.as_deref()));
+                                }
                                 draw_inspector_table(ui, &breakdown.context_rows, p);
+
+                                draw_features(ui, state, p, Place::Suburb(idx), |f| f.inspector);
+
+                                let lines = state.transit.lines_within(&sub.polygon, sub.centroid);
+                                draw_lines_nearby(ui, state, p, &lines, false);
                             }
                         }
                         Selection::Building(idx) => {
                             if let (Some(b), Some(&vis)) = (
                                 state.buildings.buildings.get(idx).cloned(),
-                                state.building_scores.get(idx),
+                                state.own_building_scores.get(idx),
                             ) {
                                 let parent_sub = figures_parent(&state.buildings, &state.suburbs, idx)
                                     .map(|si| &state.suburbs.suburbs[si]);
 
-                                let mut breakdown = explain_building(
-                                    &b,
-                                    parent_sub,
-                                    vis,
-                                    state.active_profile(),
-                                    &state.transit,
-                                    &state.routing_cache,
-                                    &state.user_polygons,
-                                );
+                                let Some(breakdown) = state.explain(Place::Building(idx)) else { return };
                                 let parent_name = parent_sub.and_then(|s| s.figures_from.clone());
-                                breakdown.apply_dataset_freshness(&freshness_map(&state.freshness_records));
 
                                 section_header(ui, p, "BUILDING INSPECTOR", Some(&b.suburb));
                                 draw_title_row(ui, state, vis, p, |ui| {
@@ -205,30 +182,18 @@ pub fn draw_inspector_panel(ctx: &egui::Context, state: &mut AppState, p: &Swiss
                                 section_header(ui, p, "BUILDING-SCALE METRICS", Some("Hyper-local"));
                                 draw_inspector_table(ui, &breakdown.building_rows, p);
 
-                                let lines = state.transit.lines_near(b.centroid, 600.0);
-                                draw_lines_nearby(ui, state, p, &lines, true);
+                                draw_features(ui, state, p, Place::Building(idx), |f| f.summary);
 
-                                if let Some(name) = parent_name {
-                                    section_header(ui, p, "SUBURB ESTIMATES", Some(&name));
-                                    let from = if name.contains(&b.suburb) {
-                                        String::new()
-                                    } else {
-                                        format!(" {} has none, so these are for {name}.", b.suburb)
-                                    };
-                                    draw_note(ui, p, &format!("Built-in approximate figures, not downloaded data.{from}"));
-                                } else {
-                                    section_header(ui, p, "AREA CONTEXT", Some(&b.suburb));
-                                    draw_note(
-                                        ui,
-                                        p,
-                                        &format!(
-                                            "No rent, crime, canopy or flood figures for {}. The score and \
-                                             dealbreakers leave them out, so compare it with inner suburbs carefully.",
-                                            b.suburb
-                                        ),
-                                    );
+                                section_header(ui, p, "SUBURB FIGURES", Some(&b.suburb));
+                                if uses_estimates(state) {
+                                    draw_note(ui, p, &estimate_note(&b.suburb, parent_name.as_deref()));
                                 }
                                 draw_inspector_table(ui, &breakdown.context_rows, p);
+
+                                draw_features(ui, state, p, Place::Building(idx), |f| f.inspector);
+
+                                let lines = state.transit.lines_near(b.centroid, 600.0);
+                                draw_lines_nearby(ui, state, p, &lines, true);
                             }
                         }
                     }
@@ -375,19 +340,60 @@ fn draw_score_badge(ui: &mut egui::Ui, state: &AppState, v: CellScoreVisual, p: 
 
 /// The badge combines two profiles in compare views while the factor rows explain only the active one.
 fn draw_compare_note(ui: &mut egui::Ui, state: &AppState, p: &SwissPalette) {
+    let small = |t: String| egui::RichText::new(t).size(9.5).color(p.ink_muted);
+    let visual = match state.selection {
+        Selection::Suburb(i) => state.suburb_scores.get(i),
+        Selection::Building(i) => state.building_scores.get(i),
+        _ => None,
+    };
+    let here = visual.filter(|v| !v.is_no_data()).map_or(String::new(), |v| format!(" ({:.0} here)", v.score * 100.0));
+    let active = state.active_profile();
+    if let Some(f) = active.solo_factor.and_then(|i| active.factors.get(i)) {
+        let name = state.metrics.for_factor(f.metric).map_or(f.name.as_str(), |c| c.spec.name);
+        ui.label(small(format!("The map shows {name} alone{here}. The score and rows here are for the whole profile.")));
+    }
     if state.compare_mode == ProfileCompareMode::Single {
         return;
     }
     let b = &state.profiles[state.compare_profile_idx.min(state.profiles.len() - 1)].name;
     ui.label(
         egui::RichText::new(format!(
-            "{} · A = {}, B = {b}. Factors below are for A.",
+            "The map shows {}{here}, A = {}, B = {b}. The score and rows here are for A.",
             state.compare_mode.label(),
             state.active_profile().name
         ))
         .size(9.5)
         .color(p.ink_muted),
     );
+}
+
+/// Whether any factor that counts still rests on built-in figures.
+fn uses_estimates(state: &AppState) -> bool {
+    let counts = |m: FactorMetric| m.is_estimate() && state.metrics.for_factor(m).is_none();
+    state.active_profile().factors.iter().any(|f| f.enabled && counts(f.metric))
+}
+
+fn estimate_note(name: &str, figures_from: Option<&str>) -> String {
+    match figures_from {
+        None => format!("Some figures are missing for {name}. The score leaves them out, so compare it carefully."),
+        Some(from) if from != name => {
+            format!("Rows marked \"built-in estimate\" are approximate, here the ones for neighbouring {from}.")
+        }
+        Some(_) => "Rows marked \"built-in estimate\" are approximate, not downloaded data.".into(),
+    }
+}
+
+/// Sections added by optional features.
+fn draw_features(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    p: &SwissPalette,
+    place: Place,
+    part: fn(&Feature) -> Option<fn(&mut egui::Ui, &mut AppState, &SwissPalette, Place)>,
+) {
+    for draw in state.features.active().filter_map(part) {
+        draw(ui, state, p, place);
+    }
 }
 
 fn draw_note(ui: &mut egui::Ui, p: &SwissPalette, text: &str) {
@@ -435,6 +441,9 @@ fn draw_inspector_table(ui: &mut egui::Ui, rows: &[InspectorRow], p: &SwissPalet
                 });
             });
         });
+        if let Some(plain) = &r.plain {
+            ui.add(egui::Label::new(egui::RichText::new(plain).size(9.4).color(p.ink_muted)).wrap());
+        }
         // Crisp 2px monochrome Swiss progress bar (no gradients/glows)
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
         let frac = (r.score_100 / 100.0).clamp(0.0, 1.0);
@@ -453,6 +462,14 @@ fn draw_inspector_table(ui: &mut egui::Ui, rows: &[InspectorRow], p: &SwissPalet
                             .color(p.warn_amber),
                     );
                 }
+                if r.points_lost >= 0.5 {
+                    ui.label(egui::RichText::new(format!("−{:.0} pts", r.points_lost)).size(8.8).monospace().color(p.ink_muted))
+                        .on_hover_text(format!(
+                            "Counts for {:.0}% of the score and costs {:.1} of 100 points",
+                            r.share * 100.0,
+                            r.points_lost
+                        ));
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let source = format!("{} · {}", r.scale_tag, r.provenance);
                     fit_label(ui, egui::RichText::new(source).size(8.8).monospace().color(p.ink_muted));
@@ -470,12 +487,12 @@ pub fn lookup_pinned_score(
     match item.kind {
         CompareItemKind::Suburb => {
             let idx = state.suburbs.find_by_id(&item.ref_id)?;
-            state.suburb_scores.get(idx).copied()
+            state.own_suburb_scores.get(idx).copied()
         }
         CompareItemKind::Building => {
             let bid = item.ref_id.parse::<u64>().ok()?;
             let idx = state.buildings.find_by_id(bid)?;
-            state.building_scores.get(idx).copied()
+            state.own_building_scores.get(idx).copied()
         }
     }
 }
