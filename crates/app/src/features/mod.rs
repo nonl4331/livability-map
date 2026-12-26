@@ -50,6 +50,15 @@ macro_rules! features {
 
 // Inspector sections and Tools entries appear in this order.
 features! {
+    personas,
+    plain_words,
+    confidence,
+    residents,
+    similar,
+    ranking,
+    report,
+    overlap,
+    bike_map,
 }
 
 /// Which modules and features are switched off, and what features remember between frames.
