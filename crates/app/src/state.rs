@@ -23,6 +23,7 @@ use livability_engine::search::{SearchHit, search_in_memory};
 use livability_engine::storage::{AppPaths, init_region_db};
 use livability_engine::streets::{Supermarket, load_supermarkets};
 use livability_engine::suburbs::{SuburbLayer, build_melbourne_suburbs};
+use livability_engine::offline_map::OfflineMap;
 use livability_engine::tiles::{BasemapStyle, CachedBasemapSource, MapTheme, MbtilesTileSource, TileSource};
 use livability_engine::user_store::{
     CompareItemKind, PinnedCompareItem, UserPin, UserPolygon, UserPolygonRole, UserStore,
@@ -254,9 +255,10 @@ impl AppState {
             {
                 Arc::new(src)
             } else {
+                let offline_map = OfflineMap::at(paths.region_offline_map(&manifest.region.id));
                 let cache_db = paths.region_basemap_cache(&manifest.region.id);
                 Arc::new(
-                    CachedBasemapSource::open(&cache_db, Arc::clone(&offline_mode))
+                    CachedBasemapSource::open(&cache_db, offline_map, Arc::clone(&offline_mode))
                         .expect("open basemap cache"),
                 )
             }
@@ -364,7 +366,7 @@ impl AppState {
             manifest,
             // Locked V1 Swiss-GIS high-contrast daylight paper default
             theme: session.as_ref().map_or(MapTheme::Light, |s| s.theme),
-            basemap_style: session.as_ref().map_or(BasemapStyle::VicMap, |s| s.basemap_style),
+            basemap_style: session.as_ref().map_or(BasemapStyle::default(), |s| s.basemap_style),
             offline_mode,
             tile_loader,
             tile_cache_epoch: 0,

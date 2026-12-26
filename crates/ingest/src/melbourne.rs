@@ -4,7 +4,7 @@ use crate::staleness::{
     upsert_dataset_freshness,
 };
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crate::gtfs::{GTFS_URL, read_timetable};
 use crate::osm_extract::{
     COVERAGE_KM, DETECTED_INDEX_URL, EXTRACT_URL, Region, detected_urls, read_detected, region_from_extract,
@@ -13,6 +13,9 @@ use rayon::prelude::*;
 use livability_engine::buildings::{
     BuildingLayer, MAX_BUILDINGS, generate_melbourne_baseline_buildings,
 };
+use crate::map_details::write_map_details;
+use crate::offline_map::download_offline_map;
+use livability_engine::offline_map::wanted_tiles;
 use livability_engine::region::RegionManifest;
 use livability_engine::routing::{TransitMode, TransitNetwork};
 use livability_engine::search::rebuild_search_fts;
@@ -22,6 +25,9 @@ use livability_engine::suburbs::{SuburbLayer, build_melbourne_suburbs};
 use rusqlite::{Connection, params};
 use std::path::Path;
 use std::sync::Arc;
+
+/// A stored map older than this is fetched again when syncing online.
+const OFFLINE_MAP_DAYS: i64 = 180;
 
 #[derive(Debug, Clone)]
 pub struct SyncReport {
@@ -210,19 +216,24 @@ pub fn sync_melbourne_region(paths: &AppPaths, online: bool) -> Result<SyncRepor
         let name = "Train & Tram Network (simplified)";
         upsert_dataset_freshness(&conn, "ptv_gtfs", name, now, None, None, transit.stops.len() as u64, None, None)?;
     }
+    let map = paths.region_offline_map(&manifest.region.id);
+    let made = |p: &Path| Some(DateTime::<Utc>::from(std::fs::metadata(p).ok()?.modified().ok()?).timestamp());
+    if online && made(&map).is_none_or(|t| now - t > OFFLINE_MAP_DAYS * 86_400) {
+        notes.push(download_offline_map(&map, &|_, _| {}).unwrap_or_else(|e| format!("Stored map download skipped: {e:#}")));
+    }
+    let details = paths.region_map_details(&manifest.region.id);
+    if let Ok(extract) = client.fetch_cached(EXTRACT_URL, None, 21 * 86_400)
+        && made(&details).is_none_or(|t| t < extract.fetched_at)
+    {
+        notes.push(write_map_details(&extract.bytes, &details).unwrap_or_else(|e| format!("Map details skipped: {e:#}")));
+    }
     // Earlier versions listed an air-quality dataset that never held any data.
     conn.execute("DELETE FROM dataset_freshness WHERE dataset_id = 'epa_air'", [])?;
-    upsert_dataset_freshness(
-        &conn,
-        "basemap_tiles",
-        "Offline Basemap Tile Cache (VicMap / OSM)",
-        now,
-        None,
-        None,
-        1,
-        None,
-        None,
-    )?;
+    conn.execute("DELETE FROM dataset_freshness WHERE dataset_id = 'basemap_tiles'", [])?;
+    if let Some(date) = made(&map) {
+        let tiles = wanted_tiles().len() as u64;
+        upsert_dataset_freshness(&conn, "basemap_tiles", "Stored Map (OpenStreetMap)", date, None, None, tiles, None, None)?;
+    }
 
     conn.execute(
         "INSERT OR REPLACE INTO region_meta (key, value) VALUES ('region_id', ?1), ('last_sync', ?2)",

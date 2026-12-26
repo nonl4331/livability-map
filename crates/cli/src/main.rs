@@ -12,7 +12,10 @@ use livability_engine::scoring::{
 use livability_engine::storage::{AppPaths, init_region_db, init_user_db};
 use livability_engine::suburbs::{SuburbLayer, build_melbourne_suburbs};
 use livability_ingest::coordinator::{CoordinatorState, run_worker_once, serve_coordinator};
-use livability_ingest::init_cache_index_db;
+use livability_ingest::map_details::write_map_details;
+use livability_ingest::offline_map::download_offline_map;
+use livability_ingest::osm_extract::EXTRACT_URL;
+use livability_ingest::{PoliteClientConfig, PoliteHttpClient, init_cache_index_db};
 use livability_ingest::melbourne::{import_custom_geojson, sync_melbourne_region};
 use livability_ingest::staleness::load_region_freshness;
 use std::path::PathBuf;
@@ -39,6 +42,14 @@ enum Commands {
         #[arg(default_value = "melbourne")]
         region: String,
         /// Allow polite cached online sync (~250 MB of building files the first time).
+        #[arg(long)]
+        online: bool,
+    },
+    /// Download the map kept on this computer: the world roughly, Melbourne in detail.
+    OfflineMap,
+    /// Add car parks, wetland, building sites and more to that map, from the OpenStreetMap extract.
+    MapDetails {
+        /// Allow downloading the extract (~95 MB) if it is not cached.
         #[arg(long)]
         online: bool,
     },
@@ -157,6 +168,20 @@ fn main() -> Result<()> {
             for note in &report.notes {
                 println!("  • {note}");
             }
+        }
+        Commands::OfflineMap => {
+            let path = paths.region_offline_map("melbourne");
+            let done = download_offline_map(&path, &|done, total| {
+                eprint!("\r{} of {} MB", done / 1_000_000, total / 1_000_000);
+            })?;
+            println!("\n{done}\nSaved {}", path.display());
+        }
+        Commands::MapDetails { online } => {
+            let path = paths.region_map_details("melbourne");
+            let config = PoliteClientConfig { offline_mode: !online, timeout_secs: 900, max_retries: 1, ..Default::default() };
+            let client = PoliteHttpClient::open(&paths.cache_index_db, &paths.cache_raw_dir, config)?;
+            let extract = client.fetch_cached(EXTRACT_URL, None, 21 * 86_400)?;
+            println!("{}\nSaved {}", write_map_details(&extract.bytes, &path)?, path.display());
         }
         Commands::CheckStaleness { region } => {
             let manifest = RegionManifest::melbourne_default()?;

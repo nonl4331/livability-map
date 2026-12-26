@@ -1,4 +1,5 @@
 use crate::geo::TileCoord;
+use crate::offline_map::{CONTEXT_ZOOM, OfflineMap, in_region};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -13,16 +14,14 @@ pub enum MapTheme {
     Light,
 }
 
-/// Free, zero-API-key, lossless high-resolution raster basemap styles.
+/// What to draw under the overlays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BasemapStyle {
-    /// Official Victorian Government VicMap Carto PNG (z0–20, ultra-clean Swiss paper cartography for Melbourne).
+    /// OpenStreetMap drawn here from the file on this computer: the world roughly, Melbourne in detail.
+    /// (Also opens settings saved with map styles that are gone.)
     #[default]
-    VicMap,
-    /// Lossless OpenStreetMap.fr PNG (z0–19, crisp building footprints, tram stops, parks, street names).
-    OsmDetailed,
-    /// Minimal neutral gray canvas (Esri Light/Dark Gray Canvas) so livability fills dominate.
-    MinimalGray,
+    #[serde(alias = "VicMap", alias = "OsmDetailed", alias = "MinimalGray")]
+    Offline,
     /// Official Victorian Government High-Res Aerial Photography PNG (z0–20, real Melbourne rooftops).
     Aerial,
 }
@@ -30,34 +29,23 @@ pub enum BasemapStyle {
 impl BasemapStyle {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::VicMap => "VicMap",
-            Self::OsmDetailed => "OSM",
-            Self::MinimalGray => "Gray",
+            Self::Offline => "Offline",
             Self::Aerial => "Aerial",
         }
     }
 
     pub fn max_zoom(&self) -> u8 {
-        match self {
-            Self::VicMap | Self::Aerial => 20,
-            Self::OsmDetailed => 19,
-            Self::MinimalGray => 16,
-        }
+        20
     }
 
     /// Light-only cartography: the renderer inverts its lightness under the dark theme, which
     /// keeps street names and full zoom depth.
     pub fn inverts_in_dark(&self) -> bool {
-        matches!(self, Self::VicMap | Self::OsmDetailed)
+        *self == Self::Offline
     }
 
-    pub fn all() -> [Self; 4] {
-        [
-            Self::VicMap,
-            Self::OsmDetailed,
-            Self::MinimalGray,
-            Self::Aerial,
-        ]
+    pub fn all() -> [Self; 2] {
+        [Self::Offline, Self::Aerial]
     }
 }
 
@@ -124,20 +112,22 @@ impl TileSource for MbtilesTileSource {
     }
 }
 
-/// Polite write-through cached raster map tile source backed by local SQLite (`basemap_cache.sqlite`).
-/// Uses free, zero-API-key, lossless PNG providers (Victorian Government VicMap Carto & Aerial,
-/// OpenStreetMap.fr, and Esri Gray Canvas), checks local SQLite cache first, respects Hard Offline Mode,
-/// and falls back cleanly to offline procedural tiles when offline and uncached.
+/// How aerial photos are filed in the cache.
+const AERIAL_KEY: &str = "vicmap_aerial_png";
+
+/// The map kept on this computer, and aerial photos: fetched politely, one at a time, and kept in
+/// `basemap_cache.sqlite`. Photos are only fetched for Melbourne up close; the stored map shows the rest.
 pub struct CachedBasemapSource {
     cache_conn: Mutex<Connection>,
     client: reqwest::blocking::Client,
     offline_mode: Arc<AtomicBool>,
     last_fetch: Mutex<Instant>,
+    offline_map: OfflineMap,
     fallback: ProceduralBasemapSource,
 }
 
 impl CachedBasemapSource {
-    pub fn open(cache_db_path: impl AsRef<Path>, offline_mode: Arc<AtomicBool>) -> Result<Self> {
+    pub fn open(cache_db_path: impl AsRef<Path>, offline_map: OfflineMap, offline_mode: Arc<AtomicBool>) -> Result<Self> {
         let path = cache_db_path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -169,58 +159,25 @@ impl CachedBasemapSource {
             client,
             offline_mode,
             last_fetch: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            offline_map,
             fallback: ProceduralBasemapSource,
         })
     }
 
-    fn cache_key(theme: MapTheme, style: BasemapStyle) -> &'static str {
-        match (theme, style) {
-            (_, BasemapStyle::Aerial) => "vicmap_aerial_png",
-            (_, BasemapStyle::OsmDetailed) => "osm_fr_png",
-            (MapTheme::Dark, BasemapStyle::MinimalGray) => "esri_dark_gray",
-            (MapTheme::Light, BasemapStyle::MinimalGray) => "esri_light_gray",
-            (_, BasemapStyle::VicMap) => "vicmap_carto_png",
-        }
+    fn aerial_url(coord: TileCoord) -> String {
+        format!(
+            "https://base.maps.vic.gov.au/service?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=AERIAL_WM_256&STYLE=default&FORMAT=image/png&TILEMATRIXSET=EPSG:3857:256&TILEMATRIX={:02}&TILEROW={}&TILECOL={}",
+            coord.z, coord.y, coord.x
+        )
     }
 
-    fn tile_url(coord: TileCoord, theme: MapTheme, style: BasemapStyle) -> String {
-        let z_pad = format!("{:02}", coord.z);
-        match (theme, style) {
-            (_, BasemapStyle::Aerial) => format!(
-                "https://base.maps.vic.gov.au/service?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=AERIAL_WM_256&STYLE=default&FORMAT=image/png&TILEMATRIXSET=EPSG:3857:256&TILEMATRIX={z_pad}&TILEROW={}&TILECOL={}",
-                coord.y, coord.x
-            ),
-            (_, BasemapStyle::OsmDetailed) => {
-                let sub = ["a", "b", "c"][((coord.x + coord.y) as usize) % 3];
-                format!(
-                    "https://{sub}.tile.openstreetmap.fr/osmfr/{}/{}/{}.png",
-                    coord.z, coord.x, coord.y
-                )
-            }
-            (MapTheme::Dark, BasemapStyle::MinimalGray) => format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{}/{}/{}",
-                coord.z, coord.y, coord.x
-            ),
-            (MapTheme::Light, BasemapStyle::MinimalGray) => format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{}/{}/{}",
-                coord.z, coord.y, coord.x
-            ),
-            (_, BasemapStyle::VicMap) => format!(
-                "https://base.maps.vic.gov.au/service?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=CARTO_WM_256&STYLE=default&FORMAT=image/png&TILEMATRIXSET=EPSG:3857:256&TILEMATRIX={z_pad}&TILEROW={}&TILECOL={}",
-                coord.y, coord.x
-            ),
-        }
-    }
-}
-
-impl CachedBasemapSource {
-    fn cached_bytes(&self, tkey: &str, coord: TileCoord) -> Option<Vec<u8>> {
+    fn cached_bytes(&self, coord: TileCoord) -> Option<Vec<u8>> {
         self.cache_conn
             .lock()
             .ok()?
             .query_row(
                 "SELECT tile_data FROM cached_tiles WHERE theme = ?1 AND z = ?2 AND x = ?3 AND y = ?4",
-                rusqlite::params![tkey, coord.z as i64, coord.x as i64, coord.y as i64],
+                rusqlite::params![AERIAL_KEY, coord.z as i64, coord.x as i64, coord.y as i64],
                 |row| row.get(0),
             )
             .ok()
@@ -229,11 +186,10 @@ impl CachedBasemapSource {
     /// Best stand-in when the real tile is unavailable: enlarge the nearest cached ancestor, and
     /// only fall back to the procedural preview when nothing nearby was ever cached.
     fn stand_in(&self, coord: TileCoord, theme: MapTheme, style: BasemapStyle) -> Option<DecodedTile> {
-        let tkey = Self::cache_key(theme, style);
-        for up in 1..=6u8.min(coord.z) {
+        for up in 1..=8u8.min(coord.z) {
             let parent = TileCoord::new(coord.z - up, coord.x >> up, coord.y >> up);
             if let Some(tile) = self
-                .cached_bytes(tkey, parent)
+                .cached_bytes(parent)
                 .and_then(|b| decode_image_bytes(parent, &b))
                 .and_then(|t| enlarge_from_ancestor(&t, coord, up))
             {
@@ -266,24 +222,33 @@ fn enlarge_from_ancestor(ancestor: &DecodedTile, coord: TileCoord, up: u8) -> Op
 impl TileSource for CachedBasemapSource {
     fn name(&self) -> &str {
         if self.offline_mode.load(Ordering::Relaxed) {
-            "Local Tile Cache (Offline)"
+            "Stored map © OpenStreetMap contributors, Vicmap"
         } else {
-            "VicMap / OSM Lossless Cache"
+            "Map © OpenStreetMap contributors, Vicmap"
         }
     }
 
     fn load_tile(&self, coord: TileCoord, theme: MapTheme, style: BasemapStyle) -> Option<DecodedTile> {
-        let tkey = Self::cache_key(theme, style);
-
+        // 0. The map kept here: when chosen, and for photos outside Melbourne and zoomed out.
+        let overview = coord.z <= CONTEXT_ZOOM || !in_region(coord);
+        if (style == BasemapStyle::Offline || overview)
+            && let Some(tile) = self.offline_map.tile(coord)
+        {
+            return Some(tile);
+        }
+        // Not downloaded yet. Any real tile is a stand-in until it is, so it is asked for again.
+        if style == BasemapStyle::Offline {
+            return self.fallback.load_tile(coord, theme, style);
+        }
         // 1. Always check local SQLite tile cache first.
-        if let Some(bytes) = self.cached_bytes(tkey, coord)
+        if let Some(bytes) = self.cached_bytes(coord)
             && let Some(decoded) = decode_image_bytes(coord, &bytes)
         {
             return Some(decoded);
         }
 
         // 2. Hard Offline Mode check — zero outbound sockets when offline.
-        if self.offline_mode.load(Ordering::Relaxed) || coord.z > style.max_zoom() {
+        if self.offline_mode.load(Ordering::Relaxed) || coord.z > style.max_zoom() || (overview && coord.z > CONTEXT_ZOOM) {
             return self.stand_in(coord, theme, style);
         }
 
@@ -297,7 +262,7 @@ impl TileSource for CachedBasemapSource {
             *last = Instant::now();
         }
 
-        let url = Self::tile_url(coord, theme, style);
+        let url = Self::aerial_url(coord);
         if let Ok(resp) = self.client.get(&url).send()
             && resp.status().is_success()
             && resp.headers().get("x-blocked").is_none()
@@ -312,7 +277,7 @@ impl TileSource for CachedBasemapSource {
                 let _ = conn.execute(
                     "INSERT OR REPLACE INTO cached_tiles (theme, z, x, y, fetched_at, tile_data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     rusqlite::params![
-                        tkey,
+                        AERIAL_KEY,
                         coord.z as i64,
                         coord.x as i64,
                         coord.y as i64,
@@ -414,11 +379,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dark_vicmap_reuses_the_labelled_light_tiles_and_differs_from_gray() {
-        let key = CachedBasemapSource::cache_key;
-        assert_eq!(key(MapTheme::Dark, BasemapStyle::VicMap), key(MapTheme::Light, BasemapStyle::VicMap));
-        assert_ne!(key(MapTheme::Dark, BasemapStyle::VicMap), key(MapTheme::Dark, BasemapStyle::MinimalGray));
-        assert!(BasemapStyle::VicMap.inverts_in_dark() && !BasemapStyle::MinimalGray.inverts_in_dark());
+    fn settings_saved_with_removed_styles_still_open() {
+        for old in ["VicMap", "OsmDetailed", "MinimalGray"] {
+            let style: BasemapStyle = serde_json::from_str(&format!("\"{old}\"")).unwrap();
+            assert_eq!(style, BasemapStyle::Offline);
+        }
+        assert_eq!(serde_json::to_string(&BasemapStyle::Offline).unwrap(), "\"Offline\"");
     }
 
     #[test]

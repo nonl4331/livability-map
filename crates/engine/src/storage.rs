@@ -3,7 +3,7 @@ use directories::ProjectDirs;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
-/// Platform-standard data directory layout matching Section 7.1 of DESIGN_SPEC.md.
+/// Platform-standard data directory layout.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
@@ -18,20 +18,25 @@ impl AppPaths {
     pub fn resolve() -> Result<Self> {
         let proj = ProjectDirs::from("io", "livability_map", "livability_map")
             .context("unable to determine platform data directory")?;
-        let data_dir = proj.data_local_dir().to_path_buf();
+        Ok(Self::at(proj.data_local_dir()))
+    }
+
+    /// The same layout under any folder.
+    pub fn at(data_dir: &Path) -> Self {
+        let data_dir = data_dir.to_path_buf();
         let regions_dir = data_dir.join("regions");
         let user_db = data_dir.join("user.db");
         let cache_dir = data_dir.join("cache");
         let cache_index_db = cache_dir.join("cache_index.sqlite");
         let cache_raw_dir = cache_dir.join("raw");
-        Ok(Self {
+        Self {
             data_dir,
             regions_dir,
             user_db,
             cache_dir,
             cache_index_db,
             cache_raw_dir,
-        })
+        }
     }
 
     pub fn region_dir(&self, region_id: &str) -> PathBuf {
@@ -44,6 +49,16 @@ impl AppPaths {
 
     pub fn region_basemap_cache(&self, region_id: &str) -> PathBuf {
         self.region_dir(region_id).join("basemap_cache.sqlite")
+    }
+
+    /// The map kept on this computer, see [`crate::offline_map`].
+    pub fn region_offline_map(&self, region_id: &str) -> PathBuf {
+        self.region_dir(region_id).join("offline_map.sqlite")
+    }
+
+    /// Optional extras on that map, see [`crate::map_details`].
+    pub fn region_map_details(&self, region_id: &str) -> PathBuf {
+        self.region_dir(region_id).join("map_details.sqlite")
     }
 
     pub fn region_pmtiles(&self, region_id: &str) -> PathBuf {

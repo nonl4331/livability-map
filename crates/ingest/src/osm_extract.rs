@@ -84,29 +84,29 @@ struct RawBuilding {
 }
 
 /// Points or segments bucketed into squares of `size_m`.
-struct Grid<T> {
+pub(crate) struct Grid<T> {
     size_m: f64,
     cells: HashMap<(i32, i32), Vec<T>>,
 }
 
 impl<T> Grid<T> {
-    fn new(size_m: f64) -> Self {
+    pub(crate) fn new(size_m: f64) -> Self {
         Self { size_m, cells: HashMap::new() }
     }
 
-    fn key(&self, p: LatLon) -> (i32, i32) {
+    pub(crate) fn key(&self, p: LatLon) -> (i32, i32) {
         (
             (p.lat * M_PER_DEG / self.size_m).floor() as i32,
             (p.lon * M_PER_DEG * COS_MELBOURNE / self.size_m).floor() as i32,
         )
     }
 
-    fn insert(&mut self, key: (i32, i32), item: T) {
+    pub(crate) fn insert(&mut self, key: (i32, i32), item: T) {
         self.cells.entry(key).or_default().push(item);
     }
 
     /// Everything in the squares from `a` to `b`, widened by `pad` squares.
-    fn around(&self, a: LatLon, b: LatLon, pad: i32) -> impl Iterator<Item = &T> {
+    pub(crate) fn around(&self, a: LatLon, b: LatLon, pad: i32) -> impl Iterator<Item = &T> {
         let ((y0, x0), (y1, x1)) = (self.key(a), self.key(b));
         (y0.min(y1) - pad..=y0.max(y1) + pad)
             .flat_map(move |y| (x0.min(x1) - pad..=x0.max(x1) + pad).map(move |x| (y, x)))
@@ -135,7 +135,7 @@ impl Nodes {
     }
 
     /// An open ring (no repeated last point), or `None` if any node is missing.
-    fn ring(&self, refs: &[i64]) -> Option<Vec<LatLon>> {
+    pub(crate) fn ring(&self, refs: &[i64]) -> Option<Vec<LatLon>> {
         let body = if refs.len() > 1 && refs.first() == refs.last() { &refs[1..] } else { refs };
         body.iter().map(|&id| self.get(id)).collect()
     }
@@ -146,7 +146,7 @@ fn owned<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, 
 }
 
 /// Join boundary ways end to end into closed rings. Pieces that never close are dropped.
-fn stitch(mut ways: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
+pub(crate) fn stitch(mut ways: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
     let mut rings = Vec::new();
     while let Some(mut ring) = ways.pop() {
         while ring.first() != ring.last() {
